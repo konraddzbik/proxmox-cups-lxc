@@ -404,7 +404,7 @@ EOF
 EOF
   (( ! EXISTING )) || cat <<EOF
            the container is restarted if that isn't active yet
-  Note:    replaces the CUPS access rules of / and /admin (the original cupsd.conf is kept)
+  Note:    replaces the CUPS access rules of / and /admin (earlier versions of cupsd.conf are kept)
 EOF
   # Part of the plan, so they are on screen before the confirmation.
   (( ! PRIVILEGED )) || printf '\n  WARNING: privileged container: its root can use EVERY USB device of this host.\n'
@@ -612,7 +612,7 @@ ct_install() {
       || fail "couldn't turn on the apt timers for automatic updates (masked?). Unmask them, or use --auto-updates no."
   elif [[ -f $updates ]]; then
     printf 'APT::Periodic::Unattended-Upgrade "0";\n' >"$updates"
-    say "automatic updates turned off"
+    say "automatic updates turned off in $updates (delete it to use your own setting)"
   fi
   if grep -q '^VERSION_ID="13"' "$etc/os-release"; then
     say "NOTE: this container runs Debian 13, whose CUPS may lack security fixes that Debian 12 has:"
@@ -665,11 +665,18 @@ UNIT
 
 # shellcheck disable=SC2153
 ct_configure_cups() {
-  local conf="${P_ETC:-/etc}/cups/cupsd.conf" tls="" other _
+  local conf="${P_ETC:-/etc}/cups/cupsd.conf" tls="" other check _
   local -a flags=()
-  # The first original stays for good; .prev is only for this run.
-  [[ -e $conf.before-cups-lxc ]] || { cp -p "$conf" "$conf.before-cups-lxc"; say "original kept as $conf.before-cups-lxc"; }
-  cp -p "$conf" "$conf.prev"
+  # .prev is the state before this run. If it's still there, the last run was interrupted
+  # and $conf may be half-changed, so start from .prev. Copies get their name only when
+  # they are complete.
+  if [[ -e $conf.prev ]]; then mv "$conf.prev" "$conf"; say "the last run was interrupted: starting from the cupsd.conf before it"; fi
+  cp -p "$conf" "$conf.tmp"; mv "$conf.tmp" "$conf.prev"
+  # The first original stays for good.
+  if [[ ! -e $conf.before-cups-lxc ]]; then
+    cp -p "$conf" "$conf.tmp"; mv "$conf.tmp" "$conf.before-cups-lxc"
+    say "original kept as $conf.before-cups-lxc"
+  fi
   undo() { mv "$conf.prev" "$conf"; rm -f "$conf.new"; systemctl restart cups || true; fail "$1; cupsd.conf is as it was before"; }
 
   # One cupsctl call: separate calls can reset each other's flags.
@@ -683,28 +690,32 @@ ct_configure_cups() {
   # port 631; / for the local network or everyone; /admin for localhost only, plus the
   # local network with --remote-admin yes.
   # The rules go right after the opening tag, because a nested <Limit> inherits only
-  # what stands above it. Other locations keep their rules; they get TLS if required.
+  # what stands above it. So the file is read twice: first to see which locations ask
+  # for a login (Debian 12 has none on /admin). Other locations keep their rules; they get TLS if required.
   [[ $P_ENCRYPTION != required ]] || tls="  Encryption Required"
   awk -v access="$P_NETWORK_ACCESS" -v admin="$P_REMOTE_ADMIN" -v tls="$tls" '
-    BEGIN { print "Port 631"; print "Browsing On" }
     { key = tolower($1) }
+    key == "<location" { loc = $2; sub(/>.*/, "", loc); ours = (loc == "/" || loc ~ /^\/admin/) }
+
+    NR == FNR {
+      if (key == "</location>") loc = ""
+      if (key ~ /^<limit/) limit = 1
+      if (key ~ /^<\/limit/) limit = 0
+      if (key == "authtype" && loc != "" && !limit) login[loc] = 1
+      next
+    }
+    FNR == 1 { print "Port 631"; print "Browsing On" }
 
     key == "<location" {
-      loc = $2; sub(/>.*/, "", loc)
-      ours = (loc == "/" || loc ~ /^\/admin/)
-      auth = limit = 0
       print
       if (ours) print "  Order allow,deny"
       if (loc == "/") print (access == "any" ? "  Allow all" : "  Allow @LOCAL")
       else if (ours && admin == "yes") print "  Allow @LOCAL"
+      if (ours && loc != "/" && !login[loc]) { print "  AuthType Default"; print "  Require user @SYSTEM" }
       if (tls != "") print tls
       next
     }
-    key == "</location>" {
-      # Debian 12 asks for no login on /admin.
-      if (ours && loc != "/" && !auth) { print "  AuthType Default"; print "  Require user @SYSTEM" }
-      loc = ""
-    }
+    key == "</location>" { loc = "" }
 
     # Outside locations: replaced by the two lines at the top. Local sockets stay.
     loc == "" && (key == "port" || key == "browsing") { next }
@@ -713,15 +724,14 @@ ct_configure_cups() {
     # Inside: drop what was written above.
     loc != "" && ours && key ~ /^(order|allow|deny|satisfy)$/ { next }
     loc != "" && (ours || tls != "") && key == "encryption" { next }
-    loc != "" && key ~ /^<limit/   { limit = 1 }
-    loc != "" && key ~ /^<\/limit/ { limit = 0 }
-    loc != "" && key == "authtype" && !limit { auth = 1 }
-    { print }' "$conf" >"$conf.new" || undo "couldn't write $conf.new"
-  cupsd -t -c "$conf.new" >/dev/null 2>&1 || undo "cupsd rejects the new configuration (cupsd -t)"
+    { print }' "$conf" "$conf" >"$conf.new" || undo "couldn't write $conf.new"
+  check="$(cupsd -t -c "$conf.new" 2>&1)" || undo "cupsd rejects the new configuration ($check)"
   chown --reference="$conf" "$conf.new"; chmod --reference="$conf" "$conf.new"
   mv "$conf.new" "$conf"
   systemctl restart cups || undo "CUPS doesn't start with the new configuration"
-  rm -f "$conf.prev"
+  # An admin may have edited the file since the last run; don't lose that.
+  if cmp -s "$conf.prev" "$conf" || cmp -s "$conf.prev" "$conf.before-cups-lxc"; then rm "$conf.prev"
+  else mv "$conf.prev" "$conf.before-last-change"; say "changed cupsd.conf; the version before is $conf.before-last-change"; fi
 
   # A more specific location overrides /, so these can be more open than --network-access.
   other="$(awk 'tolower($1) == "<location" { sub(/>.*/, "", $2); if ($2 != "/" && $2 !~ /^\/admin/) printf " %s", $2 }' "$conf")"
@@ -853,7 +863,7 @@ ct_plan() {
   printf '        /etc/avahi/avahi-daemon.conf: comment out rlimit-nproc, enable-wide-area=no\n'
   [[ $DRIVER != ipp-usb ]] || printf '        systemd units ipp-usb-standalone.service + ipp-usb-watchdog.timer\n'
   printf '        cupsctl %s\n' "${flags[*]}"
-  printf '        keep the original /etc/cups/cupsd.conf as cupsd.conf.before-cups-lxc\n'
+  printf '        keep the earlier /etc/cups/cupsd.conf next to it (.before-cups-lxc, .before-last-change)\n'
   printf '        /etc/cups/cupsd.conf: port 631, / from %s; /admin from localhost%s%s\n' \
     "$([[ $NETWORK_ACCESS == any ]] && echo everywhere || echo 'the local network')" \
     "$([[ $REMOTE_ADMIN == yes ]] && echo ' and the local network' || echo ' only')" \

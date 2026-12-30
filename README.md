@@ -199,7 +199,7 @@ In a cluster, the config follows a migrated container, but the udev rule and the
 bash -c "$(curl -fsSL https://github.com/konraddzbik/proxmox-cups-lxc/releases/latest/download/cups-lxc.sh)" cups-lxc --existing --ctid <ctid>
 ```
 
-This restarts the container if needed and replaces the CUPS access rules of `/` and `/admin`. Other rules in `cupsd.conf` stay, and the original is kept next to it as `cupsd.conf.before-cups-lxc`.
+This restarts the container if needed and replaces the CUPS access rules of `/` and `/admin`. It also makes CUPS listen on all of the container's addresses. Rules for other locations stay; `--encryption required` adds TLS to them, and going back to `optional` doesn't remove it there. The original `cupsd.conf` is kept next to it as `.before-cups-lxc`, and the version before the last change as `.before-last-change`.
 
 > [!IMPORTANT]
 > v0.1.0 created **Debian 13** containers. An update keeps the Debian version, and with it the [open CUPS vulnerabilities](#why-debian-12). To move to Debian 12, create a new container and destroy the old one.

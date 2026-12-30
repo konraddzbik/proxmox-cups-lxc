@@ -273,7 +273,7 @@ t "waits for Proxmox's lock, keeps the other edit" 0 infile "$WORK/pve/110.conf"
 t "  … and adds its own"                          0 count "$WORK/pve/110.conf" 'lxc.mount.entry' 1
 printf 'arch: amd64\nhostname: office\n' >"$WORK/pve/110.conf"   # PVE omits the key when privileged
 : >"$FX_CALLS"
-t "privileged CT is refused"                      nonzero runit --yes --existing --ctid 110
+refuse "privileged CT is refused"               "container 110 is privileged" --yes --existing --ctid 110
 t "  … and nothing is changed"                    0 nocall
 runit --yes --existing --ctid 110 --allow-privileged
 t "--allow-privileged: says what it means"        0 out 'EVERY USB device'
@@ -336,7 +336,7 @@ case "$name" in
   apt-get) log "$@"
           if [[ $1 == update && -s ${FX_APT_FAILS:-} ]]; then sed -i 1d "$FX_APT_FAILS"; exit 100; fi ;;
   cupsctl) log "$@"; [[ -z ${FX_CUPSCTL_BREAKS:-} ]] || { echo broken >"$P_ETC/cups/cupsd.conf"; } ;;
-  cupsd)  exit "${FX_CUPSD_RC:-0}" ;;
+  cupsd)  [[ ${FX_CUPSD_RC:-0} == 0 ]] || echo "Bad line 7"; exit "${FX_CUPSD_RC:-0}" ;;
   systemctl) log "$@"; [[ "$*" != *"${FX_SYSTEMCTL_FAILS:-no such call}"* ]] ;;
   *)      log "$@" ;;   # lpadmin
 esac
@@ -377,7 +377,8 @@ loc() { awk -v l="<Location $1>" '$0==l{f=1} f{print} /<\/Location>/{f=0}' "$ETC
 has() { loc "$1" | grep -q -- "$2"; }
 prov() {  # prov [VAR=value…]: run ct_provision with CUPS stubbed
   : >"$FX_CALLS"
-  mkdir -p "$ETC/cups" "$ETC/apt/apt.conf.d" "$ETC/avahi"; rm -f "$ETC/cups/"*; cp "${CONF:-$WORK/cupsd.conf}" "$ETC/cups/cupsd.conf"
+  mkdir -p "$ETC/cups" "$ETC/apt/apt.conf.d" "$ETC/avahi"; [[ -n ${KEEP_CUPS:-} ]] || rm -f "$ETC/cups/"*
+  [[ -n ${KEEP_CUPS:-} ]] || cp "${CONF:-$WORK/cupsd.conf}" "$ETC/cups/cupsd.conf"
   [[ -n ${KEEP_APT:-} ]] || rm -f "$ETC/apt/apt.conf.d/"*
   printf 'VERSION_ID="%s"\n' "${DEB:-12}" >"$ETC/os-release"
   printf '#enable-wide-area=yes\nrlimit-nproc=3\n' >"$ETC/avahi/avahi-daemon.conf"
@@ -467,15 +468,28 @@ Port 631
 </Location>
 CONF
 CONF="$WORK/custom.conf" FX_LPINFO_V="$ONE" t "provision: hand-edited cupsd.conf" 0 prov
-t "  … rules stand above a nested <Limit>, which inherits them" 0 bash -c "grep -A2 '<Location /admin>' '$ETC/cups/cupsd.conf' | grep -A1 'Order allow,deny' | grep -q '<Limit PUT POST>'"
+t "  … rules stand above a nested <Limit>, which inherits them" 0 bash -c "sed -n '/<Location .admin>/,/<Limit/p' '$ETC/cups/cupsd.conf' | grep -q 'Order allow,deny'"
 t "  … nothing in it opens /admin"                nonzero has /admin 'Allow'
+t "  … login stands above it too"                 0 bash -c "grep -A5 '<Location /admin>' '$ETC/cups/cupsd.conf' | grep -B9 '<Limit PUT POST>' | grep -q 'AuthType Default'"
 t "  … login for the methods outside the <Limit>" 0 bash -c "[[ \$(awk '/<Location \/admin>/{f=1} f; /<\/Location>/{f=0}' '$ETC/cups/cupsd.conf' | grep -c 'AuthType Default') == 2 ]]"
 t "  … other locations keep their rules"          0 has /printers/secret 'Encryption Required'
 t "  … with a warning that they override"         0 out 'WARNING: cupsd.conf has its own access rules for /printers/secret'
 t "  … the original is kept"                      0 cmp "$WORK/custom.conf" "$ETC/cups/cupsd.conf.before-cups-lxc"
+cp "$ETC/cups/cupsd.conf" "$WORK/first.conf"
+KEEP_CUPS=1 FX_LPINFO_V="$ONE" t "provision: again, nothing changed" 0 prov
+t "  … same file, no extra copies"                0 bash -c "cmp '$WORK/first.conf' '$ETC/cups/cupsd.conf' && [[ \$(ls '$ETC/cups' | wc -l) == 2 ]]"
+sed -i 's|  Allow @LOCAL|&\n  Allow 10.9.8.7|' "$ETC/cups/cupsd.conf"; cp "$ETC/cups/cupsd.conf" "$WORK/edited.conf"
+KEEP_CUPS=1 FX_LPINFO_V="$ONE" t "provision: again, after an edit by hand" 0 prov
+t "  … the edited version is kept"                0 cmp "$WORK/edited.conf" "$ETC/cups/cupsd.conf.before-last-change"
+t "  … and it says where"                         0 out 'cupsd.conf.before-last-change'
+t "  … the first original too"                    0 cmp "$WORK/custom.conf" "$ETC/cups/cupsd.conf.before-cups-lxc"
+cp "$ETC/cups/cupsd.conf" "$ETC/cups/cupsd.conf.prev"; cp "$ETC/cups/cupsd.conf" "$WORK/good.conf"; echo half >"$ETC/cups/cupsd.conf"
+KEEP_CUPS=1 FX_LPINFO_V="$ONE" t "provision: after an interrupted run" 0 prov
+t "  … starts from the good version"              0 cmp "$WORK/good.conf" "$ETC/cups/cupsd.conf"
 CONF="$WORK/custom.conf" FX_LPINFO_V="$ONE" prov P_ENCRYPTION=required
 t "  … TLS required reaches them too, once"       0 bash -c "[[ \$(grep -c 'Encryption Required' '$ETC/cups/cupsd.conf') == 3 ]]"
 FX_LPINFO_V="$ONE" FX_CUPSCTL_BREAKS=1 FX_CUPSD_RC=1 t "provision: cupsd rejects the result" nonzero prov
+t "  … shows cupsd's reason"                      0 out 'Bad line 7'
 t "  … cupsd.conf is as before"                   0 cmp "$WORK/cupsd.conf" "$ETC/cups/cupsd.conf"
 t "  … no leftovers"                              0 bash -c "[[ ! -e '$ETC/cups/cupsd.conf.new' && ! -e '$ETC/cups/cupsd.conf.prev' ]]"
 
