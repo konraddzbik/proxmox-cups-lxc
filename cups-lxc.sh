@@ -718,11 +718,13 @@ ct_verify() {
   accepting() { lpstat -a "$P_QUEUE" | awk -v p="$P_QUEUE" '$1==p && $2=="accepting" {f=1} END{exit !f}'; }
   shared()    { lpoptions -p "$P_QUEUE" | tr ' ' '\n' | grep -qx 'printer-is-shared=true'; }
   # Only this container's records (by address) for this queue (by CUPS's rp= key).
-  own()       { avahi-browse -rtp _ipp._tcp 2>/dev/null \
+  # avahi-browse sometimes never returns, even with -t, so it gets a time limit.
+  own()       { timeout -k 2 5 avahi-browse -rtp _ipp._tcp 2>/dev/null \
                   | awk -F';' -v ips="$ips" '$1=="=" && index(ips, " " $8 " ")' \
                   | grep -F "\"rp=printers/$P_QUEUE\""; }
-  advertised() { local _; for _ in $(seq 10); do own | grep -q . && return 0; sleep 1; done; return 1; }
-  airprint()  { own | grep -q '"URF='; }
+  record()    { local _; for _ in $(seq 6); do own | grep -q -- "$1" && return 0; sleep 1; done; return 1; }
+  advertised() { record .; }
+  airprint()  { record '"URF='; }
   # The LAN address, because CUPS always lets localhost in.
   local lan="" ip
   for ip in $ips; do [[ $ip != *.*.*.* ]] || { lan="$ip"; break; }; done
