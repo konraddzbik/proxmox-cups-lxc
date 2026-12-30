@@ -21,6 +21,13 @@ jobs:
           persist-credentials: false
       - name: tag matches VERSION
         run: test "$GITHUB_REF_NAME" = "v$(bash cups-lxc.sh --version)"
+      - name: tagged commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+          echo "compared to main: $status"
+          [[ $status == identical || $status == behind ]]
       - name: lint and tests
         run: shellcheck -x cups-lxc.sh tests/run.sh && tests/run.sh
       - name: checksum

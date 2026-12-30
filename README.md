@@ -53,10 +53,11 @@ bash cups-lxc.sh --dry-run       # see what it would do, change nothing
 bash cups-lxc.sh                 # do it
 ```
 
-The checksum comes from the same place as the script, so it proves an intact download, not who made it. For that, check the signed build provenance on any machine with the [GitHub CLI](https://cli.github.com):
+The checksum comes from the same place as the script, so it proves an intact download, not who made it. For that, check the signed build provenance with the [GitHub CLI](https://cli.github.com), after `gh auth login`:
 
 ```bash
-gh attestation verify cups-lxc.sh --repo konraddzbik/proxmox-cups-lxc
+gh attestation verify cups-lxc.sh --repo konraddzbik/proxmox-cups-lxc \
+  --signer-workflow konraddzbik/proxmox-cups-lxc/.github/workflows/release.yml
 ```
 
 </details>
@@ -144,7 +145,7 @@ The model is matched against `lpinfo -m`. If nothing matches, the script stops a
 
 ### Why Debian 12?
 
-When this was checked against the [Debian security tracker](https://security-tracker.debian.org/tracker/source-package/cups) on 2026-12-30, 20 CUPS vulnerabilities were fixed in Debian 12 and still open in Debian 13. Once that changes, so will the default. To use 13 anyway, pass `--template` with a name from `pveam available --section system`.
+When this was checked against the [Debian security tracker](https://security-tracker.debian.org/tracker/source-package/cups) on 2026-12-30, 20 CUPS vulnerabilities were open in Debian 13 but not in Debian 12, almost all of them fixed there. Debian 12 gets security updates (LTS) until June 2028. This is checked again for every release, and the default changes when 13 catches up. To use 13 anyway, pass `--template` with a name from `pveam available --section system`.
 
 ## Security
 
@@ -161,6 +162,7 @@ When this was checked against the [Debian security tracker](https://security-tra
 
 - **Printing has no login.** Everyone on the local network can print, as with any AirPrint printer. CUPS believes the user name a client sends, so someone who claims another user's name can see the titles of that user's recent jobs.
 - **`--network-access any` can mean the internet.** The container gets a public IPv6 address if your network offers one. Unless your router filters inbound IPv6, anyone can then print.
+- **`--remote-admin yes` needs a password.** A new container has none for root, so nobody can log in until you set one: `pct exec <ctid> -- passwd root`.
 - **Encryption uses a self-signed certificate.** It protects documents from someone listening in, not from someone who impersonates the server. With `--encryption required`, test your devices: Apple doesn't document how every iOS version handles it.
 - **Jobs that are waiting are on disk**, unencrypted, until the printer takes them. A backup made at that moment contains them, so encrypt your backups if that matters.
 - **USB isolation rests on file permissions.** The container may open USB nodes in general, but only the printer's node belongs to it (matched by serial number, if it has a usable one). A device that another udev rule makes world-writable (`0666`) is open to it too.
@@ -176,7 +178,7 @@ Found a problem? See [SECURITY.md](SECURITY.md).
 
 1. The Debian template is downloaded (`pveam download`) if it isn't there yet. Proxmox checks its checksum against a signed index.
 2. The container is created (`pct create … --unprivileged 1 --features nesting=1 --onboot 1`).
-3. `/etc/udev/rules.d/70-cups-lxc-<ctid>.rules` gives the printer's device node to the container's root (host uid 100000) and `lp` group (100007), mode `0660`.
+3. `/etc/udev/rules.d/70-cups-lxc-<ctid>.rules` gives the printer's device node to the container's root (host uid 100000) and `lp` group (100007), mode `0660`. Devices that an earlier run gave to that uid go back to root first, and udev applies its rules to all USB devices again.
 4. Two lines go into the main section of `/etc/pve/lxc/<ctid>.conf`, under Proxmox's own lock:
    ```
    lxc.cgroup2.devices.allow: c 189:* rwm
@@ -194,8 +196,10 @@ In a cluster, the config follows a migrated container, but the udev rule and the
 **Update** an existing setup, also from v0.1.0, by running the new version against it. Repeat the options you used, because the others go back to their defaults:
 
 ```bash
-bash cups-lxc.sh --existing --ctid <ctid>
+bash -c "$(curl -fsSL https://github.com/konraddzbik/proxmox-cups-lxc/releases/latest/download/cups-lxc.sh)" cups-lxc --existing --ctid <ctid>
 ```
+
+This restarts the container if needed and replaces the CUPS access rules of `/` and `/admin`. Other rules in `cupsd.conf` stay, and the original is kept next to it as `cupsd.conf.before-cups-lxc`.
 
 > [!IMPORTANT]
 > v0.1.0 created **Debian 13** containers. An update keeps the Debian version, and with it the [open CUPS vulnerabilities](#why-debian-12). To move to Debian 12, create a new container and destroy the old one.
@@ -203,7 +207,7 @@ bash cups-lxc.sh --existing --ctid <ctid>
 **Uninstall**, then replug the printer to give it back to the host:
 
 ```bash
-pct stop <ctid> && pct destroy <ctid>
+pct stop <ctid>; pct destroy <ctid>
 rm /etc/udev/rules.d/70-cups-lxc-<ctid>.rules && udevadm control --reload
 ```
 
@@ -232,6 +236,10 @@ shellcheck -x cups-lxc.sh tests/run.sh
 
 On a Mac: `docker run --rm -v "$PWD:/repo:ro" debian:13 /repo/tests/run.sh`
 
-CI runs both on every push. Pushing a tag `vX.Y.Z` that matches `VERSION` publishes a release. The script stays a single file on purpose, so you can read it before you run it.
+CI runs both on pull requests and on `main`.
+
+**Releasing:** check the [CUPS tracker](https://security-tracker.debian.org/tracker/source-package/cups) for whether Debian 12 is still the better default (`pick_template`), set `VERSION`, merge, then push the tag `vX.Y.Z` on `main`. The workflow tests and publishes it.
+
+The script stays a single file on purpose, so you can read it before you run it.
 
 In the spirit of the Proxmox VE community scripts, but an independent project. [MIT](LICENSE) licensed.

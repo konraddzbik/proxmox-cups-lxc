@@ -41,8 +41,8 @@ case "$name" in
       exec)
         shift 2; [[ $1 == -- ]] && shift
         case "$*" in
-          *ct_verify*)    log exec ct_verify; exit "${FX_VERIFY_RC:-0}" ;;
-          *ct_provision*) log exec ct_provision
+          *"; ct_verify")    log exec ct_verify; exit "${FX_VERIFY_RC:-0}" ;;
+          *"; ct_provision") log exec ct_provision
                           [[ "$*" == *"lpadmin -p"* ]] || exit 99   # the function body must travel along
                           printf '%s\n' "$@" | grep '^P_' >"$FX_ENVDUMP"
                           printf '    [ct] \033]0;evil\007 \302\2330m ✓ done\n'
@@ -56,7 +56,8 @@ case "$name" in
               printf 'arch: amd64\nunprivileged: 1\n' >"$FX_PVE/$2.conf" ;;
       *) log "$@" ;;
     esac ;;
-  *) log "$@" ;;   # udevadm
+  udevadm) log "$@"; [[ $1 != settle ]] || exit "${FX_SETTLE_RC:-0}" ;;
+  *) log "$@" ;;
 esac
 STUB
 chmod +x "$STUBS/_stub"
@@ -95,7 +96,7 @@ defaults() {
   export FX_PVESM='Name Type Status Total Used Available %\nlocal dir active 1 1 1 1%\nlocal-lvm lvmthin active 1 1 1 1%\n'
   export FX_PVEAM_AVAIL='system          alpine-3.20-default_20240908_amd64.tar.xz\nsystem          debian-12-standard_12.7-1_amd64.tar.zst\nsystem          debian-13-standard_13.1-2_amd64.tar.zst\nsystem          ubuntu-24.04-standard_24.04-2_amd64.tar.zst\n'
   export FX_PVEAM_LIST='NAME SIZE\n'
-  unset FX_TAKEN FX_PCT_STATUS FX_VERIFY_RC FX_PROVISION_RC FX_IPS FX_USBDIR_RC
+  unset FX_TAKEN FX_PCT_STATUS FX_VERIFY_RC FX_PROVISION_RC FX_IPS FX_USBDIR_RC FX_SETTLE_RC
   SYSFS="$SYS_ONE"
   rm -rf "$WORK/udev" "$WORK/pve"; mkdir -p "$WORK/udev" "$WORK/pve" "$WORK/usbdev"
 }
@@ -111,6 +112,12 @@ t() {  # t <name> <expected-rc|nonzero> <command…>
   "$@"; local rc=$?
   if [[ $want == "$rc" || ($want == nonzero && $rc != 0) ]]; then pass=$((pass + 1)); printf '  ok   %s\n' "$name"
   else fail=$((fail + 1)); printf '  FAIL %s (rc=%s, want %s)\n' "$name" "$rc" "$want"; sed 's/^/       | /' "$OUT"; fi
+}
+refuse() {  # refuse <name> <message> [args…]: must stop with this message, not just fail
+  local name="$1" msg="$2" rc; shift 2
+  runit "$@"; rc=$?
+  t "$name" 0 test "$rc" = 1
+  t "  … says why" 0 out "$msg"
 }
 out()    { grep -qF -- "$1" "$OUT"; }
 called() { grep -qF -- "$1" "$FX_CALLS"; }
@@ -134,31 +141,33 @@ t "  … makes no calls"                            0 nocall
 t "  … writes no files"                           0 nofile
 t "  … and lists what happens inside the container" 0 out 'apt-get install --no-install-recommends cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils printer-driver-brlaser unattended-upgrades'
 PRINTER=SomeQueue IP=garbage t "stray PRINTER/IP in the environment are ignored" 0 runit --dry-run
-CUPS_LXC_HOSTNAME=office runit --dry-run
-t "CUPS_LXC_* variables are honoured"            0 out 'hostname office'
+CUPS_LXC_HOSTNAME=office t "CUPS_LXC_* variables" 0 runit --dry-run
+t "  … are honoured"                             0 out 'hostname office'
 t "static IP and VLAN end up in net0"             0 runit --dry-run --ip 192.168.0.6/24 --gw 192.168.0.1 --vlan 20
 t "  … as given"                                  0 out 'ip=192.168.0.6/24,gw=192.168.0.1,ip6=auto,tag=20'
 
 echo "refusals"
 defaults
-t "real run without a terminal needs --yes"       nonzero runit
+refuse "real run without a terminal needs --yes" "no terminal to confirm on"
 t "  … and changes nothing"                       0 nocall
-t "unknown argument"                              nonzero runit --dry-rn
-t "bad hostname"                                  nonzero runit --dry-run --hostname Print_Server
-t "bad printer id"                                nonzero runit --dry-run --printer 4f9:54
-t "static IP without a gateway"                   nonzero runit --dry-run --ip 192.168.0.6/24
-t "unknown driver"                                nonzero runit --dry-run --driver foo
-t "shell in a value"                              nonzero runit --dry-run --queue 'x;touch /tmp/pwned'
-t "--existing without --ctid"                     nonzero runit --dry-run --existing
-FX_TAKEN="105" t "id already in use"              nonzero runit --dry-run --ctid 105
+refuse "unknown argument" "unknown argument: --dry-rn" --dry-rn
+refuse "bad hostname" "--hostname 'Print_Server'" --dry-run --hostname Print_Server
+refuse "bad printer id" "--printer '4f9:54'" --dry-run --printer 4f9:54
+refuse "static IP without a gateway" "needs --gw" --dry-run --ip 192.168.0.6/24
+refuse "unknown driver" "--driver 'foo'" --dry-run --driver foo
+refuse "shell in a value" "--queue 'x;touch" --dry-run --queue 'x;touch /tmp/pwned'
+refuse "--existing without --ctid" "--existing needs --ctid" --dry-run --existing
+FX_TAKEN="105" refuse "id already in use" "id 105 is already in use" --dry-run --ctid 105
 SYSFS="$SYS_NONE" t "no printer attached"         nonzero runit --dry-run
 t "  … says how to check"                         0 out "check 'lsusb'"
 SYSFS="$SYS_TWO" t "two printers need --printer"  nonzero runit --dry-run
 t "  … and lists them"                            0 out '04f9:0054:E7A123456 03f0:1234:CN999'
-t "--printer that isn't attached"                 nonzero runit --dry-run --printer 1234:5678
+refuse "--printer that isn't attached" "printer 1234:5678 not found" --dry-run --printer 1234:5678
 
-t "octet above 255"                               nonzero runit --dry-run --ip 192.168.0.300/24 --gw 192.168.0.1
-t "queue name that looks like an option"          nonzero runit --dry-run --queue -x
+refuse "octet above 255" "--ip '192.168.0.300/24'" --dry-run --ip 192.168.0.300/24 --gw 192.168.0.1
+refuse "queue name that starts with a dot"      "--queue '.x'" --dry-run --queue .x
+refuse "forgotten value doesn't swallow --dry-run" "--paper needs a value" --yes --paper --dry-run
+refuse "forgotten value at the end"             "--paper needs a value" --yes --paper
 CUPS_LXC_ROOT_UID=0100000 t "uid with a leading zero (octal)" nonzero runit --dry-run
 t "  … says why"                                  0 out 'is not a uid'
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\n' >"$WORK/id"
@@ -169,10 +178,10 @@ t "  … really"                                    nonzero out '/nonexistent'
 
 echo "warnings in the plan"
 defaults
-runit --dry-run
-t "none by default"                               nonzero out 'WARNING'
-runit --dry-run --network-access any
-t "--network-access any names IPv6"               0 out 'public IPv6'
+t "default plan"                                  0 runit --dry-run
+t "  … has none"                               nonzero out 'WARNING'
+t "--network-access any"                          0 runit --dry-run --network-access any
+t "  … names IPv6"               0 out 'public IPv6'
 
 echo "printer choice"
 defaults
@@ -212,7 +221,9 @@ t "  … isn't downloaded again"                    nonzero called 'pveam downlo
 FX_VERIFY_RC=1 t "failed checks fail the run"     nonzero runit --yes
 FX_PROVISION_RC=1 t "failed provisioning fails the run" nonzero runit --yes
 t "  … before verifying"                          nonzero called 'exec ct_verify'
-t "  … and says to re-run with --existing"        0 out '--existing --ctid 110'
+t "  … and says to re-run with --existing"        0 out '--existing --ctid 110 and all the options'
+FX_SETTLE_RC=1 t "any other failure after creation" nonzero runit --yes
+t "  … says it too"                               0 out '--existing --ctid 110 and all the options'
 
 SECRET_TOKEN=hunter2 runit --yes
 t "host environment doesn't reach the container"  nonzero called 'LEAKED'
@@ -252,6 +263,8 @@ t "  … the last key is intact"                    0 grep -qx 'unprivileged: 1'
 t "  … no temp file left"                         0 bash -c "[[ \$(ls '$WORK/pve') == 110.conf ]]"
 printf 'arch: amd64\nlock: backup\nunprivileged: 1\n' >"$WORK/pve/110.conf"
 t "locked by a backup: refused"                   nonzero runit --yes --existing --ctid 110
+t "  … says so"                                   0 out 'is locked (backup)'
+t "  … before anything is changed"                0 nocall
 t "  … config untouched"                          0 count "$WORK/pve/110.conf" 'lxc.' 0
 printf 'arch: amd64\nunprivileged: 1\n' >"$WORK/pve/110.conf"
 ( flock 9; sleep 2; printf 'memory: 1024\n' >>"$WORK/pve/110.conf" ) 9>"$WORK/lock/pve-config-110.lock" &
@@ -271,10 +284,46 @@ runit --yes --existing --ctid 110
 t "CT with a snapshot: still unprivileged"        0 infile "$WORK/udev/70-cups-lxc-110.rules" 'OWNER="100000"'
 t "  … lines go into the main section"            0 bash -c "awk '/^\\[/{exit} {print}' '$WORK/pve/110.conf' | grep -qF 'lxc.mount.entry'"
 t "  … the snapshot section is untouched"         0 count "$WORK/pve/110.conf" 'lxc.cgroup2' 1
-t "missing CT"                                    nonzero runit --yes --existing --ctid 999
+refuse "missing CT" "container 999 not found" --yes --existing --ctid 999
+
+printf 'arch: amd64\nunprivileged: 1\n' >"$WORK/pve/110.conf"
+FX_PCT_STATUS='status: running' t "dry run on a running CT" 0 runit --dry-run --existing --ctid 110
+t "  … shows the reboot"                          0 out '[dry-run] pct reboot 110'
+t "  … and does nothing"                          0 nocall
+t "  … says that access rules are replaced"       0 out 'replaces the CUPS access rules'
+
+echo "interactive"
+inter() {  # inter <answers…>: run main with whiptail answered by exit codes; inputs keep their default
+  : >"$FX_CALLS"; export -p | grep '^declare -x FX_' >"$STUBS/fx.env"
+  printf '%s\n' "$@" >"$WORK/answers"
+  env CUPS_LXC_TEST=1 CUPS_LXC_TEST_SYSFS="$SYSFS" CUPS_LXC_TEST_UDEV="$WORK/udev" CUPS_LXC_TEST_CONF="$WORK/pve" \
+    CUPS_LXC_TEST_LOCK="$WORK/lock" CUPS_LXC_TEST_USBDEV="$WORK/usbdev" ANSWERS="$WORK/answers" PATH="$STUBS:$PATH" bash -c '
+      source "$1"
+      interactive() { (( ! ASSUME_YES )); }
+      whiptail() {   # yes/no: the next answer is the exit code; input: print the default; list: print the answer
+        local a; case "$*" in
+          *--inputbox*) printf "%s" "${*: -1}" >&2; return 0 ;;
+          *--radiolist*) a="$(head -n1 "$ANSWERS")"; sed -i 1d "$ANSWERS"; printf "%s" "$a" >&2; return 0 ;;
+          *) a="$(head -n1 "$ANSWERS")"; sed -i 1d "$ANSWERS"; return "$a" ;;
+        esac; }
+      main' _ "$ROOT/cups-lxc.sh" </dev/null >"$OUT" 2>&1
+}
+defaults
+t "Defaults, then yes"                            0 inter 0 0
+t "  … creates the container"                     0 called 'pct create 110'
+defaults
+t "Advanced with everything unchanged"            0 inter 1 0
+t "  … creates the same container"                0 called 'pct create 110 local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst --hostname printserver'
+defaults
+t "Esc on the first question cancels"             1 inter 255 0
+t "  … and changes nothing"                       0 nocall
+t "No on the last question cancels"               1 inter 0 1
+t "  … and changes nothing"                       0 nocall
+SYSFS="$SYS_TWINS" t "two printers: picked from the list" 0 inter 04f9:0054:A1 0 0
+t "  … that one goes into the rule"               0 infile "$WORK/udev/70-cups-lxc-110.rules" 'ATTR{serial}=="A1"'
 
 echo "in-container functions"
-t "ct_provision and ct_verify survive declare -f" 0 bash -c "source '$ROOT/cups-lxc.sh'; bash -n <(declare -f ct_provision ct_verify)"
+t "ct_provision and ct_verify survive declare -f" 0 bash -c "source '$ROOT/cups-lxc.sh'; bash -n <(declare -f \"\${CT_FUNCS[@]}\")"
 
 CT="$WORK/ct-stubs"; mkdir -p "$CT"
 cat >"$CT/_stub" <<'STUB'
@@ -284,13 +333,18 @@ log() { printf '%s %s\n' "$name" "$*" >>"$FX_CALLS"; }
 case "$name" in
   lpstat) [[ $1 == -r ]] && echo "scheduler is running" ;;
   lpinfo) [[ $1 == -v ]] && printf '%b' "${FX_LPINFO_V:-}"; [[ $1 == -m ]] && printf '%b' "${FX_LPINFO_M:-}"; true ;;
-  *)      log "$@" ;;   # apt-get, systemctl, cupsctl, lpadmin
+  apt-get) log "$@"
+          if [[ $1 == update && -s ${FX_APT_FAILS:-} ]]; then sed -i 1d "$FX_APT_FAILS"; exit 100; fi ;;
+  cupsctl) log "$@"; [[ -z ${FX_CUPSCTL_BREAKS:-} ]] || { echo broken >"$P_ETC/cups/cupsd.conf"; } ;;
+  cupsd)  exit "${FX_CUPSD_RC:-0}" ;;
+  systemctl) log "$@"; [[ "$*" != *"${FX_SYSTEMCTL_FAILS:-no such call}"* ]] ;;
+  *)      log "$@" ;;   # lpadmin
 esac
 STUB
 chmod +x "$CT/_stub"
 for c in apt-get systemctl cupsctl lpstat lpinfo lpadmin cupsd; do ln -s _stub "$CT/$c"; done
 # Ship the function exactly as ct_run does: its definition only, none of the host's globals.
-CT_FN="$(bash -c "source '$ROOT/cups-lxc.sh'; declare -f ct_provision")"
+CT_FN="$(bash -c "source '$ROOT/cups-lxc.sh'; declare -f \"\${CT_FUNCS[@]}\"")"
 ETC="$WORK/ct-etc"
 # What cupsctl leaves after going to --remote-any and back: /admin without any access
 # rule, and CUPS on localhost only.
@@ -323,14 +377,15 @@ loc() { awk -v l="<Location $1>" '$0==l{f=1} f{print} /<\/Location>/{f=0}' "$ETC
 has() { loc "$1" | grep -q -- "$2"; }
 prov() {  # prov [VAR=value…]: run ct_provision with CUPS stubbed
   : >"$FX_CALLS"
-  mkdir -p "$ETC/cups" "$ETC/apt/apt.conf.d" "$ETC/avahi"; cp "$WORK/cupsd.conf" "$ETC/cups/cupsd.conf"
+  mkdir -p "$ETC/cups" "$ETC/apt/apt.conf.d" "$ETC/avahi"; rm -f "$ETC/cups/"*; cp "${CONF:-$WORK/cupsd.conf}" "$ETC/cups/cupsd.conf"
   [[ -n ${KEEP_APT:-} ]] || rm -f "$ETC/apt/apt.conf.d/"*
   printf 'VERSION_ID="%s"\n' "${DEB:-12}" >"$ETC/os-release"
   printf '#enable-wide-area=yes\nrlimit-nproc=3\n' >"$ETC/avahi/avahi-daemon.conf"
-  env P_ETC="$ETC" P_ENCRYPTION=optional P_AUTO_UPDATES=yes P_QUEUE=HL-1110 P_DRIVER=brlaser P_MODEL=auto P_PAPER=A4 P_SERIAL=E7A123456 \
+  env P_ETC="$ETC" P_WAIT=0 P_ENCRYPTION=optional P_AUTO_UPDATES=yes P_QUEUE=HL-1110 P_DRIVER=brlaser P_MODEL=auto P_PAPER=A4 P_SERIAL=E7A123456 \
       P_NETWORK_ACCESS=local P_REMOTE_ADMIN=no P_TRIES=1 "$@" PATH="$CT:$PATH" \
       bash -c "$CT_FN; ct_provision" >"$OUT" 2>&1
 }
+ONE='direct usb://Brother/HL-1110%20series?serial=E7A123456\n'
 export FX_LPINFO_M='gutenprint.5.3://brother-hl-1110/expert Brother HL-1110 - CUPS+Gutenprint v5.3.4\ndrv:///brlaser.drv/br1110.ppd Brother HL-1110 series, using brlaser v6\n'
 FX_LPINFO_V='direct usb://Brother/HL-1110%20series?serial=OTHER1\ndirect usb://Brother/HL-1110%20series?serial=E7A123456\nnetwork socket\n' \
   t "provision: creates the queue"                0 prov
@@ -341,7 +396,7 @@ t "  … installs the driver"                       0 called 'printer-driver-brl
 t "  … masks cups-browsed before installing"      0 bash -c "grep -m1 -E 'mask|install' '$FX_CALLS' | grep -q 'mask --now cups-browsed'"
 t "  … without Recommends"                        0 called 'install --no-install-recommends'
 t "  … upgrades packages"                         0 called 'upgrade'
-t "  … turns on security updates"                 0 infile "$ETC/apt/apt.conf.d/20auto-upgrades" 'Unattended-Upgrade "1"'
+t "  … turns on security updates"                 0 infile "$ETC/apt/apt.conf.d/52cups-lxc-updates" 'Unattended-Upgrade "1"'
 t "  … Avahi wide-area off"                       0 grep -qx 'enable-wide-area=no' "$ETC/avahi/avahi-daemon.conf"
 t "  … repairs the missing rule on /admin"        0 has /admin 'Order allow,deny'
 t "  … listens on the LAN again"                 0 bash -c "grep -qx 'Port 631' '$ETC/cups/cupsd.conf' && ! grep -qE 'Listen localhost|Browsing Off' '$ETC/cups/cupsd.conf'"
@@ -361,7 +416,10 @@ t "  … and configures nothing"                    0 bash -c "[[ -z \$(ls '$ETC
 t "  … no Debian 13 note on 12"                   nonzero out 'NOTE: this container runs Debian 13'
 FX_LPINFO_V='direct usb://Brother/HL-1110%20series?serial=E7A123456\n' prov
 FX_LPINFO_V='direct usb://Brother/HL-1110%20series?serial=E7A123456\n' DEB=13 KEEP_APT=1 prov P_AUTO_UPDATES=no
-t "provision: --auto-updates no turns them off again" 0 infile "$ETC/apt/apt.conf.d/20auto-upgrades" 'Unattended-Upgrade "0"'
+t "provision: --auto-updates no turns them off again" 0 infile "$ETC/apt/apt.conf.d/52cups-lxc-updates" 'Unattended-Upgrade "0"'
+printf 'APT::Periodic::Unattended-Upgrade "1";\n' >"$ETC/apt/apt.conf.d/20auto-upgrades"; rm -f "$ETC/apt/apt.conf.d/52cups-lxc-updates"
+FX_LPINFO_V="$ONE" DEB=13 KEEP_APT=1 prov P_AUTO_UPDATES=no
+t "  … but not the admin's own"                   0 bash -c "grep -q '\"1\"' '$ETC/apt/apt.conf.d/20auto-upgrades' && [[ ! -e '$ETC/apt/apt.conf.d/52cups-lxc-updates' ]]"
 t "  … Debian 13 gets a note"                     0 out 'NOTE: this container runs Debian 13'
 FX_LPINFO_V='direct usb://Brother/HL-1110%20series\n' \
   t "provision: no serial, one printer → use it"  0 prov P_SERIAL=
@@ -380,20 +438,100 @@ t "  … / is open to everyone, as asked"          0 has / 'Allow all'
 t "  … /admin asks for a login, also where Debian 12 has none" 0 bash -c "[[ \$(grep -c 'AuthType Default' '$ETC/cups/cupsd.conf') == 3 ]]"
 t "  … never Allow all on /admin"                 nonzero has /admin/log 'Allow all'
 
-# avahi-browse prints the record and then never returns, as seen on Debian 12.
+printf '1\n2\n' >"$WORK/aptfails"
+FX_LPINFO_V="$ONE" FX_APT_FAILS="$WORK/aptfails" t "provision: waits while the package lists are locked" 0 prov
+t "  … tries again"                               0 bash -c "[[ \$(grep -c 'apt-get update' '$FX_CALLS') == 3 ]]"
+FX_LPINFO_V="$ONE" FX_SYSTEMCTL_FAILS='apt-daily.timer' t "provision: masked apt timer" nonzero prov
+t "  … says what's wrong"                         0 out "couldn't turn on the apt timers"
+
+# A config that an admin has edited by hand.
+cat >"$WORK/custom.conf" <<'CONF'
+Port 631
+<Location />
+  Order allow,deny
+  Allow 192.168.20.0/24
+</Location>
+<Location /admin>
+  <Limit PUT POST>
+    AuthType Default
+    Require user @SYSTEM
+    Order allow,deny
+    Allow all
+  </Limit>
+  Order allow,deny
+</Location>
+<Location /printers/secret>
+  Encryption Required
+  Order allow,deny
+  Allow 192.168.20.7
+</Location>
+CONF
+CONF="$WORK/custom.conf" FX_LPINFO_V="$ONE" t "provision: hand-edited cupsd.conf" 0 prov
+t "  … rules stand above a nested <Limit>, which inherits them" 0 bash -c "grep -A2 '<Location /admin>' '$ETC/cups/cupsd.conf' | grep -A1 'Order allow,deny' | grep -q '<Limit PUT POST>'"
+t "  … nothing in it opens /admin"                nonzero has /admin 'Allow'
+t "  … login for the methods outside the <Limit>" 0 bash -c "[[ \$(awk '/<Location \/admin>/{f=1} f; /<\/Location>/{f=0}' '$ETC/cups/cupsd.conf' | grep -c 'AuthType Default') == 2 ]]"
+t "  … other locations keep their rules"          0 has /printers/secret 'Encryption Required'
+t "  … with a warning that they override"         0 out 'WARNING: cupsd.conf has its own access rules for /printers/secret'
+t "  … the original is kept"                      0 cmp "$WORK/custom.conf" "$ETC/cups/cupsd.conf.before-cups-lxc"
+CONF="$WORK/custom.conf" FX_LPINFO_V="$ONE" prov P_ENCRYPTION=required
+t "  … TLS required reaches them too, once"       0 bash -c "[[ \$(grep -c 'Encryption Required' '$ETC/cups/cupsd.conf') == 3 ]]"
+FX_LPINFO_V="$ONE" FX_CUPSCTL_BREAKS=1 FX_CUPSD_RC=1 t "provision: cupsd rejects the result" nonzero prov
+t "  … cupsd.conf is as before"                   0 cmp "$WORK/cupsd.conf" "$ETC/cups/cupsd.conf"
+t "  … no leftovers"                              0 bash -c "[[ ! -e '$ETC/cups/cupsd.conf.new' && ! -e '$ETC/cups/cupsd.conf.prev' ]]"
+
+echo "dry run and real setup agree"
+defaults; runit --dry-run
+planned_pkgs="$(sed -n 's/.*install --no-install-recommends //p' "$OUT")"; planned_flags="$(sed -n 's/^ *\(cupsctl .*\)/\1/p' "$OUT")"
+FX_LPINFO_V="$ONE" prov
+t "same packages"                                 0 called "install --no-install-recommends $planned_pkgs"
+t "same cupsctl flags"                            0 called "$planned_flags"
+t "  … and they aren't empty"                     0 test -n "$planned_pkgs" -a -n "$planned_flags"
+
+echo "final checks (ct_verify)"
 VS="$WORK/verify-stubs"; mkdir -p "$VS"
-printf '#!/bin/sh\necho "192.0.2.5 "\n' >"$VS/hostname"
-cat >"$VS/avahi-browse" <<'STUB'
-#!/bin/sh
-echo '=;eth0;IPv4;HL-1110;_ipp._tcp;local;ct.local;192.0.2.5;631;"rp=printers/HL-1110" "URF=V1.4"'
-exec sleep 60
+cat >"$VS/_stub" <<'STUB'
+#!/bin/bash
+case "$(basename "$0")" in
+  hostname) echo "192.0.2.5 fd00::5 " ;;
+  ss)       echo "LISTEN 0 4096 ${V_LISTEN:-0.0.0.0:631} 0.0.0.0:*" ;;
+  lpstat)   case "$1" in -p) echo "printer HL-1110 is idle.  enabled since today" ;;
+                         -a) echo "HL-1110 ${V_ACCEPT:-accepting} requests since today" ;; esac ;;
+  lpoptions) echo "copies=1 printer-is-shared=true" ;;
+  systemctl) [[ "$*" != *cups-browsed* || -n ${V_BROWSED:-} ]] ;;
+  apt-config) echo "APT::Periodic::Unattended-Upgrade \"${V_UPDATES:-1}\";" ;;
+  curl)     case "$*" in *POST*) printf "${V_POST:-400}" ;; *) printf "${V_ADMIN:-403}" ;; esac ;;
+  avahi-browse)   # prints the record and then never returns, as seen on Debian 12
+    [[ -n ${V_SILENT:-} ]] || echo '=;eth0;IPv4;HL-1110;_ipp._tcp;local;ct.local;192.0.2.5;631;"rp=printers/HL-1110" "URF=V1.4"'
+    [[ -z ${V_HANG:-} ]] || exec sleep 60 ;;
+esac
 STUB
-chmod +x "$VS"/*
-VERIFY_FN="$(bash -c "source '$ROOT/cups-lxc.sh'; declare -f ct_verify")"
-env P_QUEUE=HL-1110 P_DRIVER=brlaser P_NETWORK_ACCESS=local P_REMOTE_ADMIN=no P_ENCRYPTION=optional \
-  P_AUTO_UPDATES=no PATH="$VS:$CT:$PATH" bash -c "$VERIFY_FN; ct_verify" >"$OUT" 2>&1
-t "verify: finds the Bonjour record though avahi-browse hangs" 0 out '✓ advertised over Bonjour'
-t "  … and the AirPrint one"                      0 out '✓ AirPrint TXT record'
+chmod +x "$VS/_stub"
+for c in hostname ss lpstat lpoptions systemctl apt-config curl avahi-browse; do ln -s _stub "$VS/$c"; done
+ver() {  # ver [VAR=value…]: ct_verify against the config that the last prov wrote
+  env P_ETC="$ETC" P_QUEUE=HL-1110 P_DRIVER=brlaser P_NETWORK_ACCESS=local P_REMOTE_ADMIN=no P_ENCRYPTION=optional \
+    P_AUTO_UPDATES=yes "$@" PATH="$VS:$PATH" bash -c "$CT_FN; ct_verify" >"$OUT" 2>&1
+}
+bad() {  # bad <check> [VAR=value…]: exactly this check must fail
+  local desc="$1"; shift
+  ver "$@"
+  t "notices: $desc" 0 bash -c "[[ \$(grep '✗' '$OUT') == *\"✗ $desc\" && \$(grep -c '✗' '$OUT') == 1 ]]"
+}
+echo 'PreserveJobFiles No' >>"$ETC/cups/cupsd.conf"
+t "good setup passes"                             0 ver
+t "  … also when avahi-browse hangs"              0 ver V_HANG=1
+bad "CUPS listens on the LAN (:631)"              V_LISTEN=127.0.0.1:631
+bad "queue accepts jobs"                          "V_ACCEPT=not accepting"
+bad "cups-browsed not running"                    V_BROWSED=1
+bad "admin pages closed to the network"           V_ADMIN=426
+bad "print jobs without TLS refused"              P_ENCRYPTION=required
+bad "automatic security updates on"               V_UPDATES=0
+bad "admin pages: local network, with a password" P_REMOTE_ADMIN=yes V_ADMIN=200
+t "remote admin with a login passes"              0 ver P_REMOTE_ADMIN=yes V_ADMIN=401
+sed 's/Allow @LOCAL/Allow all/' "$ETC/cups/cupsd.conf" >"$WORK/open.conf"; cp "$WORK/open.conf" "$ETC/cups/cupsd.conf"
+bad "only the local network can print"
+t "  … which is fine with --network-access any"   0 ver P_NETWORK_ACCESS=any
+sed -i '/PreserveJobFiles/d' "$ETC/cups/cupsd.conf"
+bad "printed documents not kept"                  P_NETWORK_ACCESS=any
 
 echo "ways to start it"
 t "bash -c with the script's text (one-line install)" 0 bash -c 'bash -c "$(cat "$1")" cups-lxc --version | grep -qx "[0-9.]*"' _ "$ROOT/cups-lxc.sh"

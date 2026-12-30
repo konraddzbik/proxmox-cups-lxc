@@ -96,7 +96,12 @@ pct_exec() {
 # drop control characters, also the UTF-8 form of the C1 ones (0xC2 0x80-0x9F), so it
 # can't send escape sequences to root's terminal.
 printable() { LC_ALL=C sed -u -e 's/[\x00-\x08\x0b-\x1f\x7f]//g' -e 's/\xc2[\x80-\x9f]/?/g'; }
-again() { echo "re-run with --existing --ctid $CTID (plus your printer/driver flags), not as a new container"; }
+# From the moment the container exists, every failure has to say how to continue: a plain
+# re-run would create a second container. An EXIT trap, so no failure can miss it.
+hint_on_failure() {
+  (( ! DRY_RUN )) || return 0
+  trap 'rc=$?; (( rc == 0 )) || warn "To continue, fix the cause and re-run with --existing --ctid $CTID and all the options you used, not as a new container."' EXIT
+}
 
 usage() {
   cat <<EOF
@@ -148,6 +153,8 @@ parse_args() {
       --cores|--memory|--disk|--ssh-key|--printer|--queue|--driver|--model|--paper|\
       --network-access|--remote-admin|--encryption|--auto-updates)
         need="$1"; (( $# >= 2 )) || die "$need needs a value"
+        # No value starts with '-', so this is a forgotten one that would swallow a flag.
+        [[ $2 != -* ]] || die "$need needs a value, got '$2'"
         case "$need" in
           --ctid) CTID="$2" ;;               --hostname) CT_HOSTNAME="$2" ;;
           --storage) STORAGE="$2" ;;         --template-storage) TEMPLATE_STORAGE="$2" ;;
@@ -161,6 +168,7 @@ parse_args() {
           --network-access) NETWORK_ACCESS="$2" ;;
           --remote-admin) REMOTE_ADMIN="$2" ;;
           --encryption) ENCRYPTION="$2" ;;   --auto-updates) AUTO_UPDATES="$2" ;;
+          *) die "internal error: $need is not handled" ;;
         esac
         shift 2 ;;
       --existing) EXISTING=1; shift ;;
@@ -313,8 +321,8 @@ pick_storage() {
   echo "${ids[0]}"
 }
 
-# Debian 12 first: on 2026-12-30 its CUPS had 20 CVEs fixed that were still open in
-# Debian 13 (https://security-tracker.debian.org/tracker/source-package/cups).
+# Debian 12 first, because it got CUPS security fixes that 13 didn't. README, "Why Debian
+# 12?", has the details; the release steps there include checking whether that still holds.
 pick_template() {
   local t="" v
   for v in 12 13; do
@@ -331,6 +339,8 @@ fill_defaults() {
   local h
   if (( EXISTING )); then
     [[ -f $LXC_CONF_DIR/$CTID.conf ]] || die "container $CTID not found ($LXC_CONF_DIR/$CTID.conf)"
+    h="$(conf_get "$LXC_CONF_DIR/$CTID.conf" lock)"   # checked again under Proxmox's lock
+    [[ -z $h ]] || die "container $CTID is locked ($(printable <<<"$h")): wait for the running task, or 'pct unlock $CTID' if it's stale"
     h="$(conf_get "$LXC_CONF_DIR/$CTID.conf" hostname)"
     h="$(printable <<<"$h")"; [[ -z $h ]] || CT_HOSTNAME="$h"
     # Proxmox writes "unprivileged: 1" for unprivileged containers and omits the key
@@ -392,6 +402,10 @@ EOF
   Host:    udev rule $UDEV_DIR/70-cups-lxc-$CTID.rules (printer owned by the container's root),
            /dev/bus/usb bind-mounted into the container
 EOF
+  (( ! EXISTING )) || cat <<EOF
+           the container is restarted if that isn't active yet
+  Note:    replaces the CUPS access rules of / and /admin (the original cupsd.conf is kept)
+EOF
   # Part of the plan, so they are on screen before the confirmation.
   (( ! PRIVILEGED )) || printf '\n  WARNING: privileged container: its root can use EVERY USB device of this host.\n'
   [[ $NETWORK_ACCESS != any ]] || printf '\n  WARNING: anyone who can reach the container can print. It may get a public IPv6\n           address: make sure your router filters inbound IPv6.\n'
@@ -426,6 +440,7 @@ conf_ensure() {  # conf_ensure <file> <line>...
   if (( ${#missing[@]} && DRY_RUN )); then
     printf '    [dry-run] add to %s (main section):\n' "$file"
     printf '        %s\n' "${missing[@]}"
+    CONF_CHANGED=1   # so the dry run shows the restart too
   elif (( ${#missing[@]} )); then
     tmp="$file.tmp.$$"
     if ! { conf_main "$file" && printf '%s\n' "${missing[@]}" && awk '/^\[/{f=1} f' "$file"; } >"$tmp" || ! mv -f "$tmp" "$file"; then
@@ -513,13 +528,13 @@ start_ct() {
   if (( EXISTING )); then
     if [[ "$(pct status "$CTID" 2>/dev/null)" == *running* ]]; then
       # Also when an earlier run added the config lines but didn't get to the restart.
-      (( NEEDS_RESTART || DRY_RUN )) || pct_exec test -d /dev/bus/usb || NEEDS_RESTART=1
-      (( ! NEEDS_RESTART )) || run pct reboot "$CTID" || die "container $CTID didn't restart. Fix that, then $(again)."
+      (( NEEDS_RESTART )) || pct_exec test -d /dev/bus/usb || NEEDS_RESTART=1
+      (( ! NEEDS_RESTART )) || run pct reboot "$CTID" || die "container $CTID didn't restart."
     else
-      run pct start "$CTID" || die "container $CTID didn't start. Fix that, then $(again)."
+      run pct start "$CTID" || die "container $CTID didn't start."
     fi
   else
-    run pct start "$CTID" || die "container $CTID didn't start. Fix that, then $(again)."
+    run pct start "$CTID" || die "container $CTID didn't start."
   fi
   (( ! DRY_RUN )) || return 0
   local _
@@ -527,58 +542,87 @@ start_ct() {
     pct_exec getent ahostsv4 deb.debian.org >/dev/null 2>&1 && { ok "network up"; return 0; }
     sleep 2
   done
-  die "container $CTID has no network/DNS after 60 s (check bridge, DHCP, gateway). Fix that, then $(again)."
+  die "container $CTID has no network/DNS after 60 s (check bridge, DHCP, gateway)."
 }
 
 # ------------------------------------------------- inside the container ---
 # These functions are shipped into the container with `declare -f` and run there
 # by `pct exec`. Their only inputs are the P_* variables, validated above.
+CT_FUNCS=(ct_package_list ct_cupsctl_flags ct_install ct_configure_cups ct_add_queue ct_provision ct_verify)
+
+# Used on both sides, so the dry run can't differ from what is done.
+# Recommends aren't installed: cups-daemon's pull in cups-browsed, ipp-usb and colord.
+ct_package_list() {  # ct_package_list <driver> <auto-updates: yes|no>
+  printf '%s\n' cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils
+  case "$1" in
+    brlaser|hpcups|splix|gutenprint) echo "printer-driver-$1" ;;
+    ipp-usb)                         echo ipp-usb ;;
+  esac
+  [[ $2 != yes ]] || echo unattended-upgrades
+}
+ct_cupsctl_flags() {  # ct_cupsctl_flags <network-access> <remote-admin>
+  printf '%s\n' --share-printers WebInterface=Yes PreserveJobHistory=3600 PreserveJobFiles=No
+  if [[ $1 == any ]]; then echo --remote-any; else echo --no-remote-any; fi
+  if [[ $2 == yes ]]; then echo --remote-admin; else echo --no-remote-admin; fi
+}
+
 # shellcheck disable=SC2153  # P_* come from the environment set by ct_run
 ct_provision() {
   set -euo pipefail
   export LC_ALL=C DEBIAN_FRONTEND=noninteractive
   say() { printf '    [ct] %s\n' "$*"; }
   fail() { printf '    [ct] ERROR: %s\n' "$*" >&2; exit 1; }
+  ct_install
+  ct_configure_cups
+  ct_add_queue
+}
 
-  # Recommends are left out: cups-daemon's pull in cups-browsed, ipp-usb and colord.
-  local -a pkgs=(cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils)
+# shellcheck disable=SC2153
+ct_install() {
+  local etc="${P_ETC:-/etc}" try
+  local updates="$etc/apt/apt.conf.d/52cups-lxc-updates"
+  local -a pkgs=()
+  # An automatic update may be running, so wait for its lock.
   local -a apt=(apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
-                  -o DPkg::Lock::Timeout=300)   # an automatic update may be running
-  local kw=""
-  case "$P_DRIVER" in
-    brlaser)    pkgs+=(printer-driver-brlaser);    kw=brlaser ;;
-    hpcups)     pkgs+=(printer-driver-hpcups);     kw=hpcups ;;
-    splix)      pkgs+=(printer-driver-splix);      kw=splix ;;
-    gutenprint) pkgs+=(printer-driver-gutenprint); kw=gutenprint ;;
-    ipp-usb)    pkgs+=(ipp-usb) ;;
-  esac
+                  -o DPkg::Lock::Timeout=300)
+  mapfile -t pkgs < <(ct_package_list "$P_DRIVER" "$P_AUTO_UPDATES")
+
   # cups-browsed would add its own queues for IPP printers it finds, and has a history
   # of remote holes. Mask it first, so it never starts, whatever pulls it in.
   systemctl mask --now cups-browsed.service >/dev/null 2>&1 || true
 
-  apt-get update -qq
+  # That timeout doesn't cover the lock on the package lists.
+  for try in $(seq 12); do
+    if apt-get update -qq; then break; fi
+    (( try < 12 )) || fail "apt-get update keeps failing (see above)"
+    sleep "${P_WAIT:-10}"
+  done
   if [[ $P_AUTO_UPDATES == yes ]]; then
-    pkgs+=(unattended-upgrades)
     say "upgrading installed packages"
     "${apt[@]}" upgrade >/dev/null
   fi
   say "installing ${pkgs[*]}"
   "${apt[@]}" install --no-install-recommends "${pkgs[@]}" >/dev/null
+
+  # Our own file, read after the 20auto-upgrades of the package or the admin. Switching
+  # off only applies if we switched it on: the admin's own setup is left alone.
   if [[ $P_AUTO_UPDATES == yes ]]; then
-    printf 'APT::Periodic::%s "1";\n' Update-Package-Lists Unattended-Upgrade >"${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades"
-    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
-  elif [[ -f ${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades ]]; then   # turned on earlier
-    printf 'APT::Periodic::%s "0";\n' Update-Package-Lists Unattended-Upgrade >"${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades"
+    printf 'APT::Periodic::%s "1";\n' Update-Package-Lists Unattended-Upgrade >"$updates"
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null \
+      || fail "couldn't turn on the apt timers for automatic updates (masked?). Unmask them, or use --auto-updates no."
+  elif [[ -f $updates ]]; then
+    printf 'APT::Periodic::Unattended-Upgrade "0";\n' >"$updates"
+    say "automatic updates turned off"
   fi
-  if grep -q '^VERSION_ID="13"' "${P_ETC:-/etc}/os-release"; then
-    say "NOTE: this container runs Debian 13, whose CUPS lagged behind Debian 12 on security fixes (2026-12-30)."
-    say "      See https://security-tracker.debian.org/tracker/source-package/cups. To move to 12, create a new container."
+  if grep -q '^VERSION_ID="13"' "$etc/os-release"; then
+    say "NOTE: this container runs Debian 13, whose CUPS may lack security fixes that Debian 12 has:"
+    say "      https://github.com/konraddzbik/proxmox-cups-lxc#why-debian-12. To move to 12, create a new container."
   fi
 
   # avahi-daemon's nproc limit counts processes of the shared uid range in an
   # unprivileged container and can stop it from starting.
   # Wide-area DNS isn't needed for Bonjour; off, as Debian advises for CVE-2024-52615/6.
-  local avahi_conf="${P_ETC:-/etc}/avahi/avahi-daemon.conf"
+  local avahi_conf="$etc/avahi/avahi-daemon.conf"
   [[ ! -f $avahi_conf ]] || sed -i -e 's/^rlimit-nproc=/#rlimit-nproc=/' \
     -e 's/^#\{0,1\}enable-wide-area=.*/enable-wide-area=no/' "$avahi_conf"
 
@@ -617,46 +661,79 @@ UNIT
   fi
   systemctl enable --now cups avahi-daemon >/dev/null
   systemctl restart avahi-daemon
+}
+
+# shellcheck disable=SC2153
+ct_configure_cups() {
+  local conf="${P_ETC:-/etc}/cups/cupsd.conf" tls="" other _
+  local -a flags=()
+  # The first original stays for good; .prev is only for this run.
+  [[ -e $conf.before-cups-lxc ]] || { cp -p "$conf" "$conf.before-cups-lxc"; say "original kept as $conf.before-cups-lxc"; }
+  cp -p "$conf" "$conf.prev"
+  undo() { mv "$conf.prev" "$conf"; rm -f "$conf.new"; systemctl restart cups || true; fail "$1; cupsd.conf is as it was before"; }
 
   # One cupsctl call: separate calls can reset each other's flags.
-  local -a flags=(--share-printers WebInterface=Yes PreserveJobHistory=3600 PreserveJobFiles=No)
-  [[ $P_NETWORK_ACCESS == any ]] && flags+=(--remote-any) || flags+=(--no-remote-any)
-  [[ $P_REMOTE_ADMIN == yes ]] && flags+=(--remote-admin) || flags+=(--no-remote-admin)
+  mapfile -t flags < <(ct_cupsctl_flags "$P_NETWORK_ACCESS" "$P_REMOTE_ADMIN")
   say "cupsctl ${flags[*]}"
-  cupsctl "${flags[@]}"
+  cupsctl "${flags[@]}" || undo "cupsctl failed"
 
   # cupsctl only edits what it thinks has changed, and gets it wrong: --remote-any drops
   # "Order allow,deny" from the /admin locations, which opens them to everyone, and going
   # back with --no-remote-any leaves CUPS on localhost only. So write the result here:
   # port 631; / for the local network or everyone; /admin for localhost only, plus the
   # local network with --remote-admin yes.
-  local conf="${P_ETC:-/etc}/cups/cupsd.conf" tls=""
+  # The rules go right after the opening tag, because a nested <Limit> inherits only
+  # what stands above it. Other locations keep their rules; they get TLS if required.
   [[ $P_ENCRYPTION != required ]] || tls="  Encryption Required"
   awk -v access="$P_NETWORK_ACCESS" -v admin="$P_REMOTE_ADMIN" -v tls="$tls" '
-    BEGIN { print "Port 631\nBrowsing On" }
-    loc == "" && (tolower($1) == "port" || (tolower($1) == "listen" && $2 !~ /^\//)) { next }
-    loc == "" && tolower($1) == "browsing" { next }
-    /^[ \t]*<Location /   { loc = $2; sub(/>.*/, "", loc); auth = 0 }
-    loc != "" && tolower($1) == "authtype" { auth = 1 }
-    loc != "" && tolower($1) == "encryption" { next }
-    (loc == "/" || loc ~ /^\/admin/) && tolower($1) ~ /^(order|allow|deny|satisfy)$/ { next }
-    /^[ \t]*<\/Location>/ {
-      if (loc == "/") { print "  Order allow,deny"; print (access == "any" ? "  Allow all" : "  Allow @LOCAL") }
-      if (loc ~ /^\/admin/) { print "  Order allow,deny"; if (admin == "yes") print "  Allow @LOCAL"
-        if (!auth) print "  AuthType Default\n  Require user @SYSTEM" }   # Debian 12 has none on /admin
+    BEGIN { print "Port 631"; print "Browsing On" }
+    { key = tolower($1) }
+
+    key == "<location" {
+      loc = $2; sub(/>.*/, "", loc)
+      ours = (loc == "/" || loc ~ /^\/admin/)
+      auth = limit = 0
+      print
+      if (ours) print "  Order allow,deny"
+      if (loc == "/") print (access == "any" ? "  Allow all" : "  Allow @LOCAL")
+      else if (ours && admin == "yes") print "  Allow @LOCAL"
       if (tls != "") print tls
+      next
+    }
+    key == "</location>" {
+      # Debian 12 asks for no login on /admin.
+      if (ours && loc != "/" && !auth) { print "  AuthType Default"; print "  Require user @SYSTEM" }
       loc = ""
     }
-    { print }' "$conf" >"$conf.new"
-  cupsd -t -c "$conf.new" >/dev/null 2>&1 || fail "the generated $conf.new is not valid (cupsd -t)"
+
+    # Outside locations: replaced by the two lines at the top. Local sockets stay.
+    loc == "" && (key == "port" || key == "browsing") { next }
+    loc == "" && key == "listen" && $2 !~ /^\// { next }
+
+    # Inside: drop what was written above.
+    loc != "" && ours && key ~ /^(order|allow|deny|satisfy)$/ { next }
+    loc != "" && (ours || tls != "") && key == "encryption" { next }
+    loc != "" && key ~ /^<limit/   { limit = 1 }
+    loc != "" && key ~ /^<\/limit/ { limit = 0 }
+    loc != "" && key == "authtype" && !limit { auth = 1 }
+    { print }' "$conf" >"$conf.new" || undo "couldn't write $conf.new"
+  cupsd -t -c "$conf.new" >/dev/null 2>&1 || undo "cupsd rejects the new configuration (cupsd -t)"
   chown --reference="$conf" "$conf.new"; chmod --reference="$conf" "$conf.new"
   mv "$conf.new" "$conf"
-  systemctl restart cups
-  local _
-  for _ in $(seq 15); do lpstat -r 2>/dev/null | grep -q 'is running' && break; sleep 1; done
+  systemctl restart cups || undo "CUPS doesn't start with the new configuration"
+  rm -f "$conf.prev"
 
+  # A more specific location overrides /, so these can be more open than --network-access.
+  other="$(awk 'tolower($1) == "<location" { sub(/>.*/, "", $2); if ($2 != "/" && $2 !~ /^\/admin/) printf " %s", $2 }' "$conf")"
+  [[ -z $other ]] || say "WARNING: cupsd.conf has its own access rules for$other. They override --network-access; check them."
+
+  for _ in $(seq 15); do lpstat -r 2>/dev/null | grep -q 'is running' && break; sleep 1; done
+}
+
+# shellcheck disable=SC2153
+ct_add_queue() {
   # Find the printer as CUPS sees it.
-  local uri="" u ser
+  local uri="" u ser kw="" _
   local -a uris=()
   for _ in $(seq "${P_TRIES:-15}"); do
     if [[ $P_DRIVER == ipp-usb ]]; then
@@ -681,15 +758,18 @@ UNIT
   [[ -n $uri ]] || fail "CUPS can't see the printer. Inside the container check 'lsusb' and 'ls -l /dev/bus/usb/*/*' (the printer's node must be owned by root:lp)."
   say "device $uri"
 
-  local model="$P_MODEL" hint=""
+  local model="$P_MODEL" hint="" matches
   if [[ $model == auto ]]; then
     if [[ $P_DRIVER == ipp-usb ]]; then
       model=everywhere
     else
       # usb://Brother/HL-1110%20series?serial=X → "HL-1110"
       hint="$(sed -E 's#^usb://[^/]+/([^?]+).*#\1#; s#%20# #g; s# series$##' <<<"$uri")"
-      model="$(lpinfo -m 2>/dev/null | grep -iF -- "$hint" | { [[ -n $kw ]] && grep -i -- "$kw" || cat; } | awk '{print $1; exit}')" || true
-      [[ -n $model ]] || model="$(lpinfo -m 2>/dev/null | grep -iF -- "$hint" | awk '{print $1; exit}')" || true
+      # Prefer a PPD of the chosen driver; its name is in the PPD's name or description.
+      [[ $P_DRIVER == none ]] || kw="$P_DRIVER"
+      matches="$(lpinfo -m 2>/dev/null | grep -iF -- "$hint")" || true
+      model="$(grep -i -m1 -- "$kw" <<<"$matches" | cut -d' ' -f1)" || true
+      [[ -n $model ]] || model="$(head -n1 <<<"$matches" | cut -d' ' -f1)"
       [[ -n $model ]] || fail "no installed driver matches '$hint'. List: 'lpinfo -m'; re-run with --driver/--model."
     fi
   fi
@@ -705,7 +785,7 @@ UNIT
 ct_verify() {
   set -uo pipefail
   export LC_ALL=C
-  local pass=0 failed=0 ips
+  local pass=0 failed=0 ips conf="${P_ETC:-/etc}/cups/cupsd.conf"
   ips=" $(hostname -I) "
   chk() {
     local desc="$1"; shift
@@ -731,10 +811,10 @@ ct_verify() {
   for ip in $ips; do [[ $ip != *.*.*.* ]] || { lan="$ip"; break; }; done
   http() { curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}' "$@"; }
   admin_closed() { [[ -n $lan && "$(http "http://$lan:631/admin/conf/cupsd.conf")" == 403 && "$(http "http://$lan:631/admin")" == 403 ]]; }
-  conf_has()     { grep -Eiq "^[[:space:]]*$1[[:space:]]*\$" /etc/cups/cupsd.conf; }
+  conf_has()     { grep -Eiq "^[[:space:]]*$1[[:space:]]*\$" "$conf"; }
   lan_only()     { conf_has 'Allow @LOCAL' && ! conf_has '(Allow|Allow from) all'; }
   # The access rules of the /admin locations: never more than the local network.
-  admin_lan()    { ! awk '/<Location \/admin/{f=1} f; /<\/Location>/{f=0}' /etc/cups/cupsd.conf | grep -Eiq 'Allow +(from +)?all' \
+  admin_lan()    { ! awk '/<Location \/admin/{f=1} f; /<\/Location>/{f=0}' "$conf" | grep -Eiq 'Allow +(from +)?all' \
                      && [[ "$(http "http://$lan:631/admin/conf/cupsd.conf")" =~ ^(401|426)$ ]]; }
   tls_only()     { [[ -n $lan && "$(http -X POST -H 'Content-Type: application/ipp' --data-binary x "http://$lan:631/printers/$P_QUEUE")" == 426 ]]; }
   no_browsed()   { ! systemctl is-active --quiet cups-browsed; }
@@ -759,26 +839,27 @@ ct_verify() {
 }
 
 ct_plan() {
-  local plist="cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils"
-  case "$DRIVER" in
-    brlaser|hpcups|splix|gutenprint) plist+=" printer-driver-$DRIVER" ;;
-    ipp-usb) plist+=" ipp-usb" ;;
-  esac
-  [[ $AUTO_UPDATES != yes ]] || plist+=" unattended-upgrades"
+  local -a pkgs=() flags=()
+  mapfile -t pkgs < <(ct_package_list "$DRIVER" "$AUTO_UPDATES")
+  mapfile -t flags < <(ct_cupsctl_flags "$NETWORK_ACCESS" "$REMOTE_ADMIN")
   printf '    [dry-run] inside container %s:\n' "$CTID"
   printf '        mask cups-browsed\n'
-  [[ $AUTO_UPDATES != yes ]] || printf '        apt-get upgrade; turn on automatic security updates (/etc/apt/apt.conf.d/20auto-upgrades)\n'
-  printf '        apt-get install --no-install-recommends %s\n' "$plist"
+  if [[ $AUTO_UPDATES == yes ]]; then
+    printf '        apt-get upgrade; turn on automatic security updates (/etc/apt/apt.conf.d/52cups-lxc-updates)\n'
+  elif (( EXISTING )); then
+    printf '        turn automatic updates off if this script turned them on (/etc/apt/apt.conf.d/52cups-lxc-updates)\n'
+  fi
+  printf '        apt-get install --no-install-recommends %s\n' "${pkgs[*]}"
   printf '        /etc/avahi/avahi-daemon.conf: comment out rlimit-nproc, enable-wide-area=no\n'
   [[ $DRIVER != ipp-usb ]] || printf '        systemd units ipp-usb-standalone.service + ipp-usb-watchdog.timer\n'
-  printf '        cupsctl --share-printers WebInterface=Yes PreserveJobHistory=3600 PreserveJobFiles=No --%sremote-any --%sremote-admin\n' \
-    "$([[ $NETWORK_ACCESS == any ]] || echo no-)" "$([[ $REMOTE_ADMIN == yes ]] || echo no-)"
+  printf '        cupsctl %s\n' "${flags[*]}"
+  printf '        keep the original /etc/cups/cupsd.conf as cupsd.conf.before-cups-lxc\n'
   printf '        /etc/cups/cupsd.conf: port 631, / from %s; /admin from localhost%s%s\n' \
     "$([[ $NETWORK_ACCESS == any ]] && echo everywhere || echo 'the local network')" \
     "$([[ $REMOTE_ADMIN == yes ]] && echo ' and the local network' || echo ' only')" \
     "$([[ $ENCRYPTION == required ]] && echo '; Encryption Required everywhere' || true)"
-  printf '        lpadmin -p %s -E -v <printer URI, matched by serial> -m %s -o printer-is-shared=true -o media=%s\n' \
-    "$QUEUE" "$MODEL" "$PAPER"
+  printf '        lpadmin -p %s -E -v <printer URI%s> -m %s -o printer-is-shared=true -o media=%s\n' \
+    "$QUEUE" "${P_SERIAL:+, matched by serial}" "$MODEL" "$PAPER"
   printf '        lpadmin -d %s; restart avahi-daemon\n' "$QUEUE"
 }
 
@@ -794,7 +875,7 @@ ct_run() {  # ct_run <function>: run one of the ct_* functions inside the contai
     [[ $fn != ct_provision ]] || ct_plan
     return 0
   fi
-  pct_exec env "${env[@]}" bash -c "$(declare -f "$fn"); $fn" 2>&1 | printable
+  pct_exec env "${env[@]}" bash -c "$(declare -f "${CT_FUNCS[@]}"); $fn" 2>&1 | printable
 }
 
 summary() {
@@ -821,13 +902,13 @@ main() {
   select_printer
   fill_defaults
   if interactive; then
-    if ! whiptail --title "cups-lxc $VERSION" --yes-button "Defaults" --no-button "Advanced" \
-         --yesno "$(plan)" 22 100; then
-      advanced_dialog
-    fi
+    local rc=0
+    whiptail --title "cups-lxc $VERSION" --yes-button "Defaults" --no-button "Advanced" \
+      --yesno "$(plan)" 24 100 || rc=$?
+    case $rc in 0) ;; 1) advanced_dialog ;; *) die "cancelled" ;; esac   # 255 = Esc
     validate
     fill_defaults
-    (( DRY_RUN )) || whiptail --title "cups-lxc" --yesno "Go ahead?$(plan)" 22 100 || die "cancelled"
+    (( DRY_RUN )) || whiptail --title "cups-lxc" --yesno "Go ahead?$(plan)" 24 100 || die "cancelled"
   fi
   plan
   if (( ! DRY_RUN && ! ASSUME_YES )) && ! interactive; then
@@ -835,15 +916,16 @@ main() {
   fi
 
   (( EXISTING )) || create_ct
+  hint_on_failure
   passthrough
   start_ct
   log "Set up CUPS inside the container"
-  ct_run ct_provision || die "setup inside container $CTID failed (see the [ct] lines above). Fix the cause, then $(again)."
+  ct_run ct_provision || die "setup inside container $CTID failed (see the [ct] lines above)"
   log "Verify"
   if ct_run ct_verify; then
     if (( DRY_RUN )); then log "Dry run complete: nothing was changed."; else summary; fi
   else
-    die "some checks failed. Debug: pct enter $CTID; journalctl -u cups -u avahi-daemon; /var/log/cups/error_log. Then $(again)."
+    die "some checks failed. Debug: pct enter $CTID; journalctl -u cups -u avahi-daemon; /var/log/cups/error_log"
   fi
 }
 
