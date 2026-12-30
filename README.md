@@ -89,7 +89,7 @@ With a classic driver the model is matched against `lpinfo -m`. If nothing match
 
 The `ipp-usb` path is **experimental**. udev and hotplug events don't reach a container, so ipp-usb runs as a plain service and a timer restarts it every 30 s if its port is gone (after the printer was power-cycled). The first job after a power cycle can therefore wait up to half a minute. Reports welcome.
 
-**Status:** the container side (CUPS + Avahi + brlaser for a Brother HL-1110) comes from a setup that has been in daily use on a Raspberry Pi. This script itself is covered by hermetic tests (stubbed Proxmox and CUPS) and is awaiting its first end-to-end runs on real Proxmox hosts. Please open an issue with your PVE version and printer, whether it works or not.
+**Status:** early version. The container side (CUPS + Avahi + a driver, one shared queue advertised over AirPrint) started as [printserver.local](https://github.com/konraddzbik/printserver.local), the same setup for a Raspberry Pi, and was carried over to an LXC container. The script is covered by hermetic tests (stubbed Proxmox and CUPS). Please open an issue with your PVE version and printer, whether it works or not.
 
 ## What it changes on the host
 
