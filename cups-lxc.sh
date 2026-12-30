@@ -12,12 +12,19 @@
 set -euo pipefail
 export LC_ALL=C
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 
-# Paths, overridable so the tests can point them at a scratch directory.
-SYSFS_USB="${SYSFS_USB:-/sys/bus/usb/devices}"
-UDEV_DIR="${UDEV_DIR:-/etc/udev/rules.d}"
-LXC_CONF_DIR="${LXC_CONF_DIR:-/etc/pve/lxc}"
+SYSFS_USB=/sys/bus/usb/devices
+UDEV_DIR=/etc/udev/rules.d
+USB_DEV_DIR=/dev/bus/usb
+LXC_CONF_DIR=/etc/pve/lxc
+PVE_LOCK_DIR=/run/lock/lxc        # where Proxmox locks container configs
+# Only the tests may point these at a scratch directory.
+if [[ ${CUPS_LXC_TEST:-0} == 1 ]]; then
+  SYSFS_USB="${CUPS_LXC_TEST_SYSFS:-$SYSFS_USB}"     UDEV_DIR="${CUPS_LXC_TEST_UDEV:-$UDEV_DIR}"
+  LXC_CONF_DIR="${CUPS_LXC_TEST_CONF:-$LXC_CONF_DIR}" PVE_LOCK_DIR="${CUPS_LXC_TEST_LOCK:-$PVE_LOCK_DIR}"
+  USB_DEV_DIR="${CUPS_LXC_TEST_USBDEV:-$USB_DEV_DIR}"
+fi
 
 # ---------------------------------------------------------------- defaults ---
 # Precedence: command-line flag > CUPS_LXC_* environment variable > default below.
@@ -26,7 +33,7 @@ CTID="${CUPS_LXC_CTID:-}"
 CT_HOSTNAME="${CUPS_LXC_HOSTNAME:-printserver}"
 STORAGE="${CUPS_LXC_STORAGE:-}"                       # rootfs storage; empty = auto
 TEMPLATE_STORAGE="${CUPS_LXC_TEMPLATE_STORAGE:-local}"
-TEMPLATE="${CUPS_LXC_TEMPLATE:-}"                     # empty = newest debian-12/13-standard
+TEMPLATE="${CUPS_LXC_TEMPLATE:-}"                     # empty = newest debian-12-standard, else 13
 BRIDGE="${CUPS_LXC_BRIDGE:-vmbr0}"
 VLAN="${CUPS_LXC_VLAN:-}"
 IP="${CUPS_LXC_IP:-dhcp}"                             # dhcp or CIDR, e.g. 192.168.0.6/24
@@ -35,15 +42,17 @@ CORES="${CUPS_LXC_CORES:-1}"
 MEMORY="${CUPS_LXC_MEMORY:-512}"                      # MiB
 DISK="${CUPS_LXC_DISK:-4}"                            # GiB
 SSH_KEY_FILE="${CUPS_LXC_SSH_KEY:-}"
-PRINTER="${CUPS_LXC_PRINTER:-}"                       # vvvv:pppp; empty = detect
+PRINTER="${CUPS_LXC_PRINTER:-}"                       # vvvv:pppp[:serial]; empty = detect
 QUEUE="${CUPS_LXC_QUEUE:-}"                           # empty = derived from the printer
 DRIVER="${CUPS_LXC_DRIVER:-auto}"                     # auto|brlaser|hpcups|splix|gutenprint|ipp-usb|none
 MODEL="${CUPS_LXC_MODEL:-auto}"                       # auto|everywhere|<PPD name from lpinfo -m>
 PAPER="${CUPS_LXC_PAPER:-A4}"
 NETWORK_ACCESS="${CUPS_LXC_NETWORK_ACCESS:-local}"    # local|any
-REMOTE_ADMIN="${CUPS_LXC_REMOTE_ADMIN:-no}"           # no|yes
+REMOTE_ADMIN="${CUPS_LXC_REMOTE_ADMIN:-no}"           # no|yes (local network only)
+ENCRYPTION="${CUPS_LXC_ENCRYPTION:-optional}"         # optional|required
+AUTO_UPDATES="${CUPS_LXC_AUTO_UPDATES:-yes}"          # yes|no
 ROOT_UID="${CUPS_LXC_ROOT_UID:-100000}"               # host uid of the container's root (default idmap)
-ASSUME_YES=0 DRY_RUN=0 EXISTING=0
+ASSUME_YES=0 DRY_RUN=0 EXISTING=0 ALLOW_PRIVILEGED=0 PRIVILEGED=0 NEEDS_RESTART=0
 
 # ----------------------------------------------------------------- helpers ---
 if [[ -t 1 ]]; then C_B=$'\033[1;36m' C_G=$'\033[1;32m' C_Y=$'\033[1;33m' C_R=$'\033[1;31m' C_0=$'\033[0m'
@@ -77,6 +86,18 @@ write_file() {  # write_file <path> <content>
   fi
 }
 
+# Run a command in the container. pct exec hands the caller's environment to the
+# container by default, so start it from an empty one: root's shell may hold secrets.
+# No terminal on stdin either, or its output could go there directly, past printable().
+pct_exec() {
+  env -i PATH="$PATH" TERM="${TERM:-dumb}" LC_ALL=C pct exec "$CTID" -- "$@" </dev/null
+}
+# The container's output is not trusted to be plain text (it may be an old container):
+# drop control characters, also the UTF-8 form of the C1 ones (0xC2 0x80-0x9F), so it
+# can't send escape sequences to root's terminal.
+printable() { LC_ALL=C sed -u -e 's/[\x00-\x08\x0b-\x1f\x7f]//g' -e 's/\xc2[\x80-\x9f]/?/g'; }
+again() { echo "re-run with --existing --ctid $CTID (plus your printer/driver flags), not as a new container"; }
+
 usage() {
   cat <<EOF
 cups-lxc.sh $VERSION: CUPS + AirPrint in a Proxmox LXC container, with USB printer passthrough.
@@ -88,7 +109,7 @@ Container
   --hostname NAME       hostname, also the Bonjour name (default: printserver)
   --storage NAME        storage for the root disk (default: local-lvm/local-zfs/first rootdir storage)
   --template-storage N  storage that holds templates (default: local)
-  --template FILE       template file name (default: newest debian-12/13-standard)
+  --template FILE       template file name (default: newest debian-12-standard, else 13)
   --bridge NAME         network bridge (default: vmbr0)
   --vlan TAG            VLAN tag
   --ip dhcp|CIDR        address (default: dhcp; reserve it on the router)
@@ -97,16 +118,21 @@ Container
   --ssh-key FILE        public key(s) for root in the container (default: none; use 'pct enter')
 
 Printer
-  --printer VID:PID     USB printer to pass through (default: the only one found, or ask)
+  --printer VID:PID[:SERIAL]
+                        USB printer to pass through (default: the only one found, or ask)
   --queue NAME          CUPS queue name (default: from the printer model)
   --driver NAME         auto|brlaser|hpcups|splix|gutenprint|ipp-usb|none (default: auto)
   --model NAME          auto|everywhere|<PPD from 'lpinfo -m'> (default: auto)
   --paper SIZE          default media (default: A4)
   --network-access V    who may print: local (LAN only, default) | any
-  --remote-admin V      CUPS admin pages over the network: no (default) | yes
+  --remote-admin V      CUPS admin pages from the local network: no (default) | yes
+  --encryption V        optional (default) | required: refuse print jobs without TLS
+  --auto-updates V      install Debian security updates automatically: yes (default) | no
 
 Run
   --existing            re-run passthrough + setup on the existing container --ctid
+  --allow-privileged    with --existing: accept a privileged container. Its root can
+                        then use EVERY USB device of the host, not only the printer
   --dry-run             print what would change, change nothing
   -y, --yes             no questions; required when there is no terminal
   -h, --help            this help
@@ -120,7 +146,7 @@ parse_args() {
     case "$1" in
       --ctid|--hostname|--storage|--template-storage|--template|--bridge|--vlan|--ip|--gw|\
       --cores|--memory|--disk|--ssh-key|--printer|--queue|--driver|--model|--paper|\
-      --network-access|--remote-admin)
+      --network-access|--remote-admin|--encryption|--auto-updates)
         need="$1"; (( $# >= 2 )) || die "$need needs a value"
         case "$need" in
           --ctid) CTID="$2" ;;               --hostname) CT_HOSTNAME="$2" ;;
@@ -134,9 +160,11 @@ parse_args() {
           --model) MODEL="$2" ;;             --paper) PAPER="$2" ;;
           --network-access) NETWORK_ACCESS="$2" ;;
           --remote-admin) REMOTE_ADMIN="$2" ;;
+          --encryption) ENCRYPTION="$2" ;;   --auto-updates) AUTO_UPDATES="$2" ;;
         esac
         shift 2 ;;
       --existing) EXISTING=1; shift ;;
+      --allow-privileged) ALLOW_PRIVILEGED=1; shift ;;
       --dry-run)  DRY_RUN=1; shift ;;
       -y|--yes)   ASSUME_YES=1; shift ;;
       -h|--help)  usage; exit 0 ;;
@@ -149,35 +177,41 @@ parse_args() {
 # Everything that ends up in a command line, a config file or a udev rule is
 # validated against a strict pattern first.
 validate() {
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  local ipv4="$octet(\\.$octet){3}"
   [[ -z $CTID || $CTID =~ ^[1-9][0-9]{2,8}$ ]]       || die "--ctid '$CTID': a number from 100"
-  [[ $CT_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "--hostname '$CT_HOSTNAME': lowercase letters, digits, '-'"
+  # An existing container keeps its hostname, whatever it is.
+  (( EXISTING )) || [[ $CT_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "--hostname '$CT_HOSTNAME': lowercase letters, digits, '-'"
   [[ -z $STORAGE || $STORAGE =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--storage '$STORAGE' is not a storage id"
   [[ $TEMPLATE_STORAGE =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--template-storage '$TEMPLATE_STORAGE' is not a storage id"
   [[ -z $TEMPLATE || $TEMPLATE =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*\.tar\.(gz|xz|zst)$ ]] || die "--template '$TEMPLATE' is not a template file name"
   [[ $BRIDGE =~ ^[A-Za-z0-9_.-]{1,15}$ ]]            || die "--bridge '$BRIDGE' is not an interface name"
   [[ -z $VLAN || ($VLAN =~ ^[0-9]{1,4}$ && $VLAN -ge 1 && $VLAN -le 4094) ]] || die "--vlan '$VLAN': 1-4094"
-  [[ $IP == dhcp || $IP =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || die "--ip '$IP': 'dhcp' or an IPv4 CIDR like 192.168.0.6/24"
-  [[ -z $GW || $GW =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "--gw '$GW' is not an IPv4 address"
+  [[ $IP == dhcp || $IP =~ ^$ipv4/([1-9]|[12][0-9]|3[0-2])$ ]] || die "--ip '$IP': 'dhcp' or an IPv4 CIDR like 192.168.0.6/24"
+  [[ -z $GW || $GW =~ ^$ipv4$ ]] || die "--gw '$GW' is not an IPv4 address"
   [[ $IP == dhcp || -n $GW ]]                         || die "a static --ip needs --gw"
   [[ $CORES =~ ^[1-9][0-9]?$ ]]                       || die "--cores '$CORES': 1-99"
   [[ $MEMORY =~ ^[0-9]+$ && $MEMORY -ge 128 ]]        || die "--memory '$MEMORY': MiB, at least 128"
   [[ $DISK =~ ^[0-9]+$ && $DISK -ge 2 ]]              || die "--disk '$DISK': GiB, at least 2"
   [[ -z $SSH_KEY_FILE || -r $SSH_KEY_FILE ]]          || die "--ssh-key '$SSH_KEY_FILE' is not readable"
-  [[ -z $PRINTER || $PRINTER =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || die "--printer '$PRINTER': VID:PID in lowercase hex, e.g. 04f9:0054 (see lsusb)"
-  [[ -z $QUEUE || $QUEUE =~ ^[A-Za-z0-9_.-]{1,127}$ ]] || die "--queue '$QUEUE': letters, digits, '_', '.', '-'"
+  if [[ -n $SSH_KEY_FILE ]] && grep -q 'PRIVATE KEY' "$SSH_KEY_FILE"; then die "--ssh-key '$SSH_KEY_FILE' is a private key: pass the .pub file"; fi
+  [[ -z $PRINTER || $PRINTER =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9\ ._-]+)?$ ]] || die "--printer '$PRINTER': VID:PID or VID:PID:SERIAL, the ids in lowercase hex, e.g. 04f9:0054 (see lsusb)"
+  [[ -z $QUEUE || $QUEUE =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}$ ]] || die "--queue '$QUEUE': letters, digits, '_', '.', '-', starting with a letter or digit"
   [[ $DRIVER =~ ^(auto|brlaser|hpcups|splix|gutenprint|ipp-usb|none)$ ]] || die "--driver '$DRIVER' is not one of auto|brlaser|hpcups|splix|gutenprint|ipp-usb|none"
   [[ $MODEL =~ ^(auto|everywhere|[A-Za-z0-9_.:/+-]+)$ ]] || die "--model '$MODEL' is not a valid model"
   [[ $PAPER =~ ^[A-Za-z0-9_.-]+$ ]]                   || die "--paper '$PAPER' is not a media name"
   [[ $NETWORK_ACCESS =~ ^(local|any)$ ]]              || die "--network-access must be 'local' or 'any'"
   [[ $REMOTE_ADMIN =~ ^(yes|no)$ ]]                   || die "--remote-admin must be 'yes' or 'no'"
-  [[ $ROOT_UID =~ ^[0-9]+$ ]]                         || die "ROOT_UID '$ROOT_UID' is not a number"
+  [[ $ENCRYPTION =~ ^(optional|required)$ ]]          || die "--encryption must be 'optional' or 'required'"
+  [[ $AUTO_UPDATES =~ ^(yes|no)$ ]]                   || die "--auto-updates must be 'yes' or 'no'"
+  [[ $ROOT_UID =~ ^(0|[1-9][0-9]{0,8})$ ]]            || die "CUPS_LXC_ROOT_UID '$ROOT_UID' is not a uid"
   (( ! EXISTING )) || [[ -n $CTID ]]                  || die "--existing needs --ctid"
 }
 
 preflight() {
   local t
   (( BASH_VERSINFO[0] >= 4 )) || die "bash 4+ needed"
-  for t in pct pveam pvesh pvesm udevadm; do
+  for t in pct pveam pvesh pvesm udevadm flock; do
     command -v "$t" >/dev/null || die "'$t' not found: run this on a Proxmox VE host"
   done
   (( DRY_RUN )) || [[ $EUID -eq 0 || ${CUPS_LXC_TEST:-0} == 1 ]] || die "run as root on the Proxmox host"
@@ -207,31 +241,48 @@ list_printers() {  # vid:pid|ipp|manufacturer|product|serial, one per printer
   done
 }
 
+# Is this the serial exactly as the kernel reports it, and not one clean() has changed?
+usb_serial_is() {  # usb_serial_is <vid:pid> <serial>
+  local d
+  for d in "$SYSFS_USB"/*; do
+    [[ -r $d/serial && -r $d/idVendor && -r $d/idProduct ]] || continue
+    if [[ "$(<"$d/idVendor"):$(<"$d/idProduct")" == "$1" && "$(tr -d '\0' <"$d/serial")" == "$2" ]]; then return 0; fi
+  done
+  return 1
+}
+
 P_ID="" P_IPP=0 P_MAKE="" P_PRODUCT="" P_SERIAL=""
+# The printers in found[] as --printer values: vid:pid, plus the serial if there is one.
+printer_ids() {
+  local line id ser
+  for line in "$@"; do IFS='|' read -r id _ _ _ ser <<<"$line"; printf '%s\n' "$id${ser:+:$ser}"; done
+}
 select_printer() {
-  local -a found=() items=()
-  local line choice id mk pr
+  local -a found=() items=() match=() ids=()
+  local i choice="" id mk pr
   mapfile -t found < <(list_printers)
   (( ${#found[@]} )) || die "no USB printer found on this host. Plug it in, power it on, and check 'lsusb'."
+  mapfile -t ids < <(printer_ids "${found[@]}")
 
-  if [[ -n $PRINTER ]]; then
-    for line in "${found[@]}"; do [[ ${line%%|*} == "$PRINTER" ]] && choice="$line" && break; done
-    [[ -n ${choice:-} ]] || die "printer $PRINTER not found. USB printers on this host: $(printf '%s ' "${found[@]%%|*}")"
-  elif (( ${#found[@]} == 1 )); then
-    choice="${found[0]}"
+  if [[ -n $PRINTER ]]; then choice="$PRINTER"
+  elif (( ${#found[@]} == 1 )); then choice="${ids[0]}"
   elif interactive; then
-    for line in "${found[@]}"; do
-      IFS='|' read -r id _ mk pr _ <<<"$line"
-      items+=("$id" "$mk $pr" OFF)
+    for i in "${!found[@]}"; do
+      IFS='|' read -r id _ mk pr _ <<<"${found[i]}"
+      items+=("${ids[i]}" "$mk $pr" OFF)
     done
     items[2]=ON
     choice="$(whiptail --title "cups-lxc" --radiolist "Several USB printers found. Which one goes to the container?" \
-      16 70 6 "${items[@]}" 3>&1 1>&2 2>&3)" || die "cancelled"
-    for line in "${found[@]}"; do [[ ${line%%|*} == "$choice" ]] && choice="$line" && break; done
+      16 76 6 "${items[@]}" 3>&1 1>&2 2>&3)" || die "cancelled"
   else
-    die "several USB printers found; pick one with --printer: $(printf '%s ' "${found[@]%%|*}")"
+    die "several USB printers found; pick one with --printer: $(printf '%s ' "${ids[@]}")"
   fi
-  IFS='|' read -r P_ID P_IPP P_MAKE P_PRODUCT P_SERIAL <<<"$choice"
+  for i in "${!found[@]}"; do
+    if [[ $choice == "${ids[i]}" || $choice == "${found[i]%%|*}" ]]; then match+=("${found[i]}"); fi
+  done
+  (( ${#match[@]} )) || die "printer $choice not found. USB printers on this host: $(printf '%s ' "${ids[@]}")"
+  (( ${#match[@]} == 1 )) || die "$choice matches ${#match[@]} printers. Pick one with --printer VID:PID:SERIAL, or unplug the others: $(printf '%s ' "${ids[@]}")"
+  IFS='|' read -r P_ID P_IPP P_MAKE P_PRODUCT P_SERIAL <<<"${match[0]}"
   PRINTER="$P_ID"
   ok "printer $P_ID: ${P_MAKE:-?} ${P_PRODUCT:-?}${P_SERIAL:+ (serial $P_SERIAL)}"
 }
@@ -262,10 +313,15 @@ pick_storage() {
   echo "${ids[0]}"
 }
 
+# Debian 12 first: on 2026-12-30 its CUPS had 20 CVEs fixed that were still open in
+# Debian 13 (https://security-tracker.debian.org/tracker/source-package/cups).
 pick_template() {
-  local t
-  t="$(pveam available --section system 2>/dev/null | awk '{print $2}' \
-        | grep -E '^debian-1[23]-standard_.*_amd64\.tar\.(zst|xz|gz)$' | sort -V | tail -n1)" || true
+  local t="" v
+  for v in 12 13; do
+    t="$(pveam available --section system 2>/dev/null | awk '{print $2}' \
+          | grep -E "^debian-$v-standard_.*_amd64\\.tar\\.(zst|xz|gz)\$" | sort -V | tail -n1)" || true
+    [[ -z $t ]] || break
+  done
   [[ -n $t ]] || die "no Debian 12/13 template in 'pveam available' (run 'pveam update', or pass --template)"
   echo "$t"
 }
@@ -276,7 +332,14 @@ fill_defaults() {
   if (( EXISTING )); then
     [[ -f $LXC_CONF_DIR/$CTID.conf ]] || die "container $CTID not found ($LXC_CONF_DIR/$CTID.conf)"
     h="$(conf_get "$LXC_CONF_DIR/$CTID.conf" hostname)"
-    [[ -z $h ]] || CT_HOSTNAME="$h"
+    h="$(printable <<<"$h")"; [[ -z $h ]] || CT_HOSTNAME="$h"
+    # Proxmox writes "unprivileged: 1" for unprivileged containers and omits the key
+    # for privileged ones. Root in those is root on the host: no file permission
+    # keeps it from the other USB devices.
+    if [[ "$(conf_get "$LXC_CONF_DIR/$CTID.conf" unprivileged)" != 1 ]]; then
+      (( ALLOW_PRIVILEGED )) || die "container $CTID is privileged: its root could use every USB device of this host, not only the printer. Create a new container instead (without --existing), or accept that with --allow-privileged."
+      PRIVILEGED=1 ROOT_UID=0
+    fi
   else
     if [[ -n $CTID ]]; then
       pvesh get /cluster/nextid --vmid "$CTID" >/dev/null 2>&1 || die "id $CTID is already in use"
@@ -289,7 +352,7 @@ fill_defaults() {
   [[ $DRIVER != auto ]] || DRIVER="$(pick_driver "${P_ID%%:*}" "$P_IPP")"
   if [[ -z $QUEUE ]]; then
     local base="${P_PRODUCT:-Printer}"; base="${base% series}"
-    QUEUE="$(tr ' ' '_' <<<"$base" | tr -cd 'A-Za-z0-9_.-')"
+    QUEUE="$(tr ' ' '_' <<<"$base" | tr -cd 'A-Za-z0-9_.-' | sed 's/^[^A-Za-z0-9]*//')"
     QUEUE="${QUEUE:0:64}"; [[ -n $QUEUE ]] || QUEUE=Printer
   fi
 }
@@ -324,11 +387,15 @@ EOF
 EOF
   cat <<EOF
   Printer: $PRINTER ${P_MAKE} ${P_PRODUCT} → queue "$QUEUE", driver $DRIVER, model $MODEL, paper $PAPER
-  CUPS:    network access $NETWORK_ACCESS, remote admin $REMOTE_ADMIN
+  CUPS:    network access $NETWORK_ACCESS, remote admin $REMOTE_ADMIN, encryption $ENCRYPTION
+  Updates: $([[ $AUTO_UPDATES == yes ]] && echo "upgrade packages now, then Debian security updates automatically" || echo "none: you update the container yourself")
   Host:    udev rule $UDEV_DIR/70-cups-lxc-$CTID.rules (printer owned by the container's root),
            /dev/bus/usb bind-mounted into the container
-
 EOF
+  # Part of the plan, so they are on screen before the confirmation.
+  (( ! PRIVILEGED )) || printf '\n  WARNING: privileged container: its root can use EVERY USB device of this host.\n'
+  [[ $NETWORK_ACCESS != any ]] || printf '\n  WARNING: anyone who can reach the container can print. It may get a public IPv6\n           address: make sure your router filters inbound IPv6.\n'
+  echo
 }
 
 # ------------------------------------------------------------- host steps ---
@@ -336,17 +403,40 @@ EOF
 # [pve:pending] sections. Only the part before the first "[" is the running config.
 conf_main() { if [[ -f $1 ]]; then awk '/^\[/{exit} {print}' "$1"; fi; }
 conf_get()  { conf_main "$1" | awk -v k="$2:" '$1==k {sub(/^[^:]*: */, ""); print; exit}'; }
-conf_insert() {  # conf_insert <file> <line>: add a line at the end of the main section
-  local file="$1" line="$2" tmp
-  if (( DRY_RUN )); then
-    printf '    [dry-run] add to %s (main section):\n        %s\n' "$file" "$line"; return
+# Add the missing lines at the end of the main section. Sets CONF_CHANGED.
+# Proxmox's own lock is held for the check and the edit, and the new file replaces the
+# old one by rename (what Proxmox does too), so a crash or a backup job at the wrong
+# moment can't leave a truncated config or lose an edit.
+CONF_CHANGED=0
+conf_ensure() {  # conf_ensure <file> <line>...
+  local file="$1" l tmp fd; shift
+  local -a missing=()
+  CONF_CHANGED=0
+  if (( ! DRY_RUN )); then
+    mkdir -p "$PVE_LOCK_DIR"
+    exec {fd}>>"$PVE_LOCK_DIR/pve-config-$CTID.lock"
+    flock -w 10 "$fd" || die "the config of container $CTID is locked by another Proxmox task; try again when it's done"
+    [[ -f $file ]] || die "$file not found"
+    l="$(conf_get "$file" lock)"
+    [[ -z $l ]] || die "container $CTID is locked ($l): wait for the running task, or 'pct unlock $CTID' if it's stale"
   fi
-  if ! grep -q '^\[' "$file" 2>/dev/null; then printf '%s\n' "$line" >>"$file"; return; fi
-  tmp="$(mktemp)"
-  awk -v l="$line" '!done && /^\[/ {print l; done=1} {print}' "$file" >"$tmp"
-  cat "$tmp" >"$file"   # rewrite in place rather than mv: /etc/pve is a cluster filesystem
-  rm -f "$tmp"
+  for l in "$@"; do
+    if conf_main "$file" | grep -qxF "$l"; then ok "already in $file: ${l%%:*}"; else missing+=("$l"); fi
+  done
+  if (( ${#missing[@]} && DRY_RUN )); then
+    printf '    [dry-run] add to %s (main section):\n' "$file"
+    printf '        %s\n' "${missing[@]}"
+  elif (( ${#missing[@]} )); then
+    tmp="$file.tmp.$$"
+    if ! { conf_main "$file" && printf '%s\n' "${missing[@]}" && awk '/^\[/{f=1} f' "$file"; } >"$tmp" || ! mv -f "$tmp" "$file"; then
+      rm -f "$tmp"; die "couldn't write $file (is the cluster quorate?); it is unchanged"
+    fi
+    CONF_CHANGED=1
+  fi
+  # Release before pct start/reboot, which take the same lock.
+  if (( ! DRY_RUN )); then exec {fd}>&-; fi
 }
+
 create_ct() {
   log "Template"
   if pveam list "$TEMPLATE_STORAGE" 2>/dev/null | grep -qF "vztmpl/$TEMPLATE"; then
@@ -371,56 +461,73 @@ create_ct() {
 
 passthrough() {
   log "USB passthrough"
-  local conf="$LXC_CONF_DIR/$CTID.conf" rule="$UDEV_DIR/70-cups-lxc-$CTID.rules" restart=0
-  local vid="${PRINTER%%:*}" pid="${PRINTER##*:}"
+  local conf="$LXC_CONF_DIR/$CTID.conf" rule="$UDEV_DIR/70-cups-lxc-$CTID.rules"
+  local vid="${P_ID%%:*}" pid="${P_ID##*:}" match other id
   if conf_main "$conf" | grep -q '^lxc\.idmap'; then
     warn "$conf has a custom lxc.idmap; the udev rule assumes the container's root is host uid $ROOT_UID (set CUPS_LXC_ROOT_UID if not)"
   fi
-  # Proxmox writes "unprivileged: 1" for unprivileged containers and omits the key
-  # for privileged ones. A container we're about to create is unprivileged.
-  if (( EXISTING )) && [[ "$(conf_get "$conf" unprivileged)" != 1 ]]; then
-    ROOT_UID=0; warn "container $CTID is privileged: the printer goes to host root:lp"
+
+  # Match the serial too, so an identical printer isn't handed over as well. Only a
+  # serial that needs no quoting goes into the rule.
+  match="ATTR{idVendor}==\"$vid\", ATTR{idProduct}==\"$pid\""
+  if [[ $P_SERIAL =~ ^[A-Za-z0-9._-]+$ ]] && usb_serial_is "$P_ID" "$P_SERIAL"; then
+    match+=", ATTR{serial}==\"$P_SERIAL\""
+  else
+    warn "the printer has no usable serial number: every USB device with id $P_ID goes to the container"
   fi
 
+  # Containers with the same id mapping share the host uid of their root, so they
+  # can open each other's printers.
+  for other in "$UDEV_DIR"/70-cups-lxc-*.rules; do
+    [[ -f $other && $other != "$rule" ]] || continue
+    id="${other##*70-cups-lxc-}"; id="${id%.rules}"
+    if [[ ! -f $LXC_CONF_DIR/$id.conf ]]; then warn "$other is left over from a container that isn't on this host: remove it if you don't need it"
+    elif grep -q "OWNER=\"$ROOT_UID\"" "$other"; then warn "containers $CTID and $id have the same id mapping, so root in one can use the other's printer (README: Security)"; fi
+  done
+
   # The printer's device node belongs to the container's root (and its 'lp' group,
-  # gid 7 inside), so CUPS in the container can open it and nothing else can.
+  # gid 7 inside), so CUPS in the container can open it.
   local lp_gid=$(( ROOT_UID == 0 ? 7 : ROOT_UID + 7 ))
-  write_file "$rule" "# Managed by cups-lxc.sh: USB printer $PRINTER for container $CTID
-SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"$vid\", ATTR{idProduct}==\"$pid\", OWNER=\"$ROOT_UID\", GROUP=\"$lp_gid\", MODE=\"0660\""
+  write_file "$rule" "# Managed by cups-lxc.sh: USB printer $P_ID for container $CTID
+SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", $match, OWNER=\"$ROOT_UID\", GROUP=\"$lp_gid\", MODE=\"0660\""
   run udevadm control --reload
-  run udevadm trigger --subsystem-match=usb --attr-match="idVendor=$vid" --attr-match="idProduct=$pid"
+  # udev sets an owner only where a rule names one, so a device that an earlier rule
+  # handed over would stay with the container. Take all back, then apply the rules to
+  # every USB device (other print containers get theirs again).
+  if (( ROOT_UID != 0 )) && [[ -d $USB_DEV_DIR ]]; then
+    run find "$USB_DEV_DIR" -type c -uid "$ROOT_UID" -exec chown root:root '{}' +
+  fi
+  run udevadm trigger --subsystem-match=usb
+  run udevadm settle --timeout=10
 
   # Bind the whole /dev/bus/usb, not one device node: the node's number changes
   # every time the printer is unplugged or power-cycled. The udev rule above decides
-  # which node the container may actually open.
-  local -a lines=("lxc.cgroup2.devices.allow: c 189:* rwm"
-                  "lxc.mount.entry: /dev/bus/usb dev/bus/usb none bind,optional,create=dir")
-  local l
-  for l in "${lines[@]}"; do
-    if conf_main "$conf" | grep -qxF "$l"; then ok "already in $conf: ${l%%:*}"
-    else conf_insert "$conf" "$l"; restart=1; fi
-  done
-  NEEDS_RESTART=$restart
+  # which node an unprivileged container may actually open.
+  conf_ensure "$conf" "lxc.cgroup2.devices.allow: c 189:* rwm" \
+                      "lxc.mount.entry: /dev/bus/usb dev/bus/usb none bind,optional,create=dir"
+  NEEDS_RESTART=$CONF_CHANGED
 }
 
 start_ct() {
   log "Start"
   if (( EXISTING )); then
     if [[ "$(pct status "$CTID" 2>/dev/null)" == *running* ]]; then
-      (( ! NEEDS_RESTART )) || run pct reboot "$CTID"
+      # Also when an earlier run added the config lines but didn't get to the restart.
+      (( NEEDS_RESTART || DRY_RUN )) || pct_exec test -d /dev/bus/usb || NEEDS_RESTART=1
+      (( ! NEEDS_RESTART )) || run pct reboot "$CTID" || die "container $CTID didn't restart. Fix that, then $(again)."
     else
-      run pct start "$CTID"
+      run pct start "$CTID" || die "container $CTID didn't start. Fix that, then $(again)."
     fi
   else
-    run pct start "$CTID"
+    run pct start "$CTID" || die "container $CTID didn't start. Fix that, then $(again)."
   fi
   (( ! DRY_RUN )) || return 0
   local _
   for _ in $(seq 30); do
-    pct exec "$CTID" -- getent ahostsv4 deb.debian.org >/dev/null 2>&1 && { ok "network up"; return 0; }
+    pct_exec getent ahostsv4 deb.debian.org >/dev/null 2>&1 && { ok "network up"; return 0; }
     sleep 2
   done
-  die "container $CTID has no network/DNS after 60 s (check bridge, DHCP, gateway)"
+  die "container $CTID has no network/DNS after 60 s (check bridge, DHCP, gateway). Fix that, then $(again)."
 }
 
 # ------------------------------------------------- inside the container ---
@@ -433,7 +540,10 @@ ct_provision() {
   say() { printf '    [ct] %s\n' "$*"; }
   fail() { printf '    [ct] ERROR: %s\n' "$*" >&2; exit 1; }
 
-  local -a pkgs=(cups cups-filters avahi-daemon avahi-utils curl usbutils)
+  # Recommends are left out: cups-daemon's pull in cups-browsed, ipp-usb and colord.
+  local -a pkgs=(cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils)
+  local -a apt=(apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+                  -o DPkg::Lock::Timeout=300)   # an automatic update may be running
   local kw=""
   case "$P_DRIVER" in
     brlaser)    pkgs+=(printer-driver-brlaser);    kw=brlaser ;;
@@ -442,18 +552,35 @@ ct_provision() {
     gutenprint) pkgs+=(printer-driver-gutenprint); kw=gutenprint ;;
     ipp-usb)    pkgs+=(ipp-usb) ;;
   esac
-  say "installing ${pkgs[*]}"
+  # cups-browsed would add its own queues for IPP printers it finds, and has a history
+  # of remote holes. Mask it first, so it never starts, whatever pulls it in.
+  systemctl mask --now cups-browsed.service >/dev/null 2>&1 || true
+
   apt-get update -qq
-  apt-get install -y -qq "${pkgs[@]}" >/dev/null
+  if [[ $P_AUTO_UPDATES == yes ]]; then
+    pkgs+=(unattended-upgrades)
+    say "upgrading installed packages"
+    "${apt[@]}" upgrade >/dev/null
+  fi
+  say "installing ${pkgs[*]}"
+  "${apt[@]}" install --no-install-recommends "${pkgs[@]}" >/dev/null
+  if [[ $P_AUTO_UPDATES == yes ]]; then
+    printf 'APT::Periodic::%s "1";\n' Update-Package-Lists Unattended-Upgrade >"${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades"
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+  elif [[ -f ${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades ]]; then   # turned on earlier
+    printf 'APT::Periodic::%s "0";\n' Update-Package-Lists Unattended-Upgrade >"${P_ETC:-/etc}/apt/apt.conf.d/20auto-upgrades"
+  fi
+  if grep -q '^VERSION_ID="13"' "${P_ETC:-/etc}/os-release"; then
+    say "NOTE: this container runs Debian 13, whose CUPS lagged behind Debian 12 on security fixes (2026-12-30)."
+    say "      See https://security-tracker.debian.org/tracker/source-package/cups. To move to 12, create a new container."
+  fi
 
   # avahi-daemon's nproc limit counts processes of the shared uid range in an
   # unprivileged container and can stop it from starting.
-  local avahi_conf=/etc/avahi/avahi-daemon.conf
-  [[ ! -f $avahi_conf ]] || sed -i 's/^rlimit-nproc=/#rlimit-nproc=/' "$avahi_conf"
-
-  # cups-browsed (a Recommends of cups) would add its own queues for IPP printers it
-  # finds, including the one ipp-usb publishes on localhost. One queue is enough.
-  systemctl disable --now cups-browsed.service >/dev/null 2>&1 || true
+  # Wide-area DNS isn't needed for Bonjour; off, as Debian advises for CVE-2024-52615/6.
+  local avahi_conf="${P_ETC:-/etc}/avahi/avahi-daemon.conf"
+  [[ ! -f $avahi_conf ]] || sed -i -e 's/^rlimit-nproc=/#rlimit-nproc=/' \
+    -e 's/^#\{0,1\}enable-wide-area=.*/enable-wide-area=no/' "$avahi_conf"
 
   if [[ $P_DRIVER == ipp-usb ]]; then
     # ipp-usb is normally started by udev, which doesn't run in a container.
@@ -492,16 +619,44 @@ UNIT
   systemctl restart avahi-daemon
 
   # One cupsctl call: separate calls can reset each other's flags.
-  local -a flags=(--share-printers WebInterface=Yes PreserveJobHistory=3600)
+  local -a flags=(--share-printers WebInterface=Yes PreserveJobHistory=3600 PreserveJobFiles=No)
   [[ $P_NETWORK_ACCESS == any ]] && flags+=(--remote-any) || flags+=(--no-remote-any)
   [[ $P_REMOTE_ADMIN == yes ]] && flags+=(--remote-admin) || flags+=(--no-remote-admin)
   say "cupsctl ${flags[*]}"
   cupsctl "${flags[@]}"
+
+  # cupsctl only edits what it thinks has changed, and gets it wrong: --remote-any drops
+  # "Order allow,deny" from the /admin locations, which opens them to everyone, and going
+  # back with --no-remote-any leaves CUPS on localhost only. So write the result here:
+  # port 631; / for the local network or everyone; /admin for localhost only, plus the
+  # local network with --remote-admin yes.
+  local conf="${P_ETC:-/etc}/cups/cupsd.conf" tls=""
+  [[ $P_ENCRYPTION != required ]] || tls="  Encryption Required"
+  awk -v access="$P_NETWORK_ACCESS" -v admin="$P_REMOTE_ADMIN" -v tls="$tls" '
+    BEGIN { print "Port 631\nBrowsing On" }
+    loc == "" && (tolower($1) == "port" || (tolower($1) == "listen" && $2 !~ /^\//)) { next }
+    loc == "" && tolower($1) == "browsing" { next }
+    /^[ \t]*<Location /   { loc = $2; sub(/>.*/, "", loc); auth = 0 }
+    loc != "" && tolower($1) == "authtype" { auth = 1 }
+    loc != "" && tolower($1) == "encryption" { next }
+    (loc == "/" || loc ~ /^\/admin/) && tolower($1) ~ /^(order|allow|deny|satisfy)$/ { next }
+    /^[ \t]*<\/Location>/ {
+      if (loc == "/") { print "  Order allow,deny"; print (access == "any" ? "  Allow all" : "  Allow @LOCAL") }
+      if (loc ~ /^\/admin/) { print "  Order allow,deny"; if (admin == "yes") print "  Allow @LOCAL"
+        if (!auth) print "  AuthType Default\n  Require user @SYSTEM" }   # Debian 12 has none on /admin
+      if (tls != "") print tls
+      loc = ""
+    }
+    { print }' "$conf" >"$conf.new"
+  cupsd -t -c "$conf.new" >/dev/null 2>&1 || fail "the generated $conf.new is not valid (cupsd -t)"
+  chown --reference="$conf" "$conf.new"; chmod --reference="$conf" "$conf.new"
+  mv "$conf.new" "$conf"
+  systemctl restart cups
   local _
   for _ in $(seq 15); do lpstat -r 2>/dev/null | grep -q 'is running' && break; sleep 1; done
 
   # Find the printer as CUPS sees it.
-  local uri="" u
+  local uri="" u ser
   local -a uris=()
   for _ in $(seq "${P_TRIES:-15}"); do
     if [[ $P_DRIVER == ipp-usb ]]; then
@@ -510,8 +665,14 @@ UNIT
     else
       mapfile -t uris < <(lpinfo -v 2>/dev/null | awk '$2 ~ /^usb:\/\// {print $2}')
       if [[ -n $P_SERIAL ]]; then
-        for u in "${uris[@]}"; do [[ $u == *"serial=$P_SERIAL"* ]] && uri="$u" && break; done
+        for u in "${uris[@]}"; do
+          [[ $u == *[?\&]serial=* ]] || continue
+          ser="${u#*[?&]serial=}"; ser="${ser%%&*}"
+          [[ ${ser//%20/ } != "$P_SERIAL" ]] || { uri="$u"; break; }
+        done
       fi
+      # Some printers report another serial in their IEEE 1284 id than in the USB
+      # descriptor. If CUPS can open only one printer, that's the one we passed in.
       [[ -n $uri || ${#uris[@]} -ne 1 ]] || uri="${uris[0]}"
     fi
     [[ -z $uri ]] || break
@@ -562,6 +723,19 @@ ct_verify() {
                   | grep -F "\"rp=printers/$P_QUEUE\""; }
   advertised() { local _; for _ in $(seq 10); do own | grep -q . && return 0; sleep 1; done; return 1; }
   airprint()  { own | grep -q '"URF='; }
+  # The LAN address, because CUPS always lets localhost in.
+  local lan="" ip
+  for ip in $ips; do [[ $ip != *.*.*.* ]] || { lan="$ip"; break; }; done
+  http() { curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+  admin_closed() { [[ -n $lan && "$(http "http://$lan:631/admin/conf/cupsd.conf")" == 403 && "$(http "http://$lan:631/admin")" == 403 ]]; }
+  conf_has()     { grep -Eiq "^[[:space:]]*$1[[:space:]]*\$" /etc/cups/cupsd.conf; }
+  lan_only()     { conf_has 'Allow @LOCAL' && ! conf_has '(Allow|Allow from) all'; }
+  # The access rules of the /admin locations: never more than the local network.
+  admin_lan()    { ! awk '/<Location \/admin/{f=1} f; /<\/Location>/{f=0}' /etc/cups/cupsd.conf | grep -Eiq 'Allow +(from +)?all' \
+                     && [[ "$(http "http://$lan:631/admin/conf/cupsd.conf")" =~ ^(401|426)$ ]]; }
+  tls_only()     { [[ -n $lan && "$(http -X POST -H 'Content-Type: application/ipp' --data-binary x "http://$lan:631/printers/$P_QUEUE")" == 426 ]]; }
+  no_browsed()   { ! systemctl is-active --quiet cups-browsed; }
+  updates_on()   { apt-config dump APT::Periodic::Unattended-Upgrade | grep -q '"1"' && systemctl is-active --quiet apt-daily-upgrade.timer; }
   chk "cups active"                    systemctl is-active --quiet cups
   chk "avahi-daemon active"            systemctl is-active --quiet avahi-daemon
   chk "CUPS listens on the LAN (:631)" on_lan
@@ -570,22 +744,36 @@ ct_verify() {
   chk "queue shared"                   shared
   chk "advertised over Bonjour"        advertised
   chk "AirPrint TXT record (URF)"      airprint
+  chk "cups-browsed not running"       no_browsed
+  chk "printed documents not kept"     conf_has 'PreserveJobFiles No'
+  if [[ $P_REMOTE_ADMIN == yes ]]; then chk "admin pages: local network, with a password" admin_lan
+  else chk "admin pages closed to the network" admin_closed; fi
+  [[ $P_NETWORK_ACCESS == any ]] || chk "only the local network can print"  lan_only
+  [[ $P_ENCRYPTION != required ]] || chk "print jobs without TLS refused"   tls_only
+  [[ $P_AUTO_UPDATES != yes ]]   || chk "automatic security updates on"     updates_on
   printf '    %d passed, %d failed\n' "$pass" "$failed"
   (( failed == 0 ))
 }
 
 ct_plan() {
-  local plist="cups cups-filters avahi-daemon avahi-utils curl usbutils"
+  local plist="cups cups-client cups-filters avahi-daemon avahi-utils ca-certificates curl usbutils"
   case "$DRIVER" in
     brlaser|hpcups|splix|gutenprint) plist+=" printer-driver-$DRIVER" ;;
     ipp-usb) plist+=" ipp-usb" ;;
   esac
+  [[ $AUTO_UPDATES != yes ]] || plist+=" unattended-upgrades"
   printf '    [dry-run] inside container %s:\n' "$CTID"
-  printf '        apt-get install %s\n' "$plist"
-  printf '        comment out rlimit-nproc in /etc/avahi/avahi-daemon.conf; disable cups-browsed\n'
+  printf '        mask cups-browsed\n'
+  [[ $AUTO_UPDATES != yes ]] || printf '        apt-get upgrade; turn on automatic security updates (/etc/apt/apt.conf.d/20auto-upgrades)\n'
+  printf '        apt-get install --no-install-recommends %s\n' "$plist"
+  printf '        /etc/avahi/avahi-daemon.conf: comment out rlimit-nproc, enable-wide-area=no\n'
   [[ $DRIVER != ipp-usb ]] || printf '        systemd units ipp-usb-standalone.service + ipp-usb-watchdog.timer\n'
-  printf '        cupsctl --share-printers WebInterface=Yes PreserveJobHistory=3600 --%sremote-any --%sremote-admin\n' \
+  printf '        cupsctl --share-printers WebInterface=Yes PreserveJobHistory=3600 PreserveJobFiles=No --%sremote-any --%sremote-admin\n' \
     "$([[ $NETWORK_ACCESS == any ]] || echo no-)" "$([[ $REMOTE_ADMIN == yes ]] || echo no-)"
+  printf '        /etc/cups/cupsd.conf: port 631, / from %s; /admin from localhost%s%s\n' \
+    "$([[ $NETWORK_ACCESS == any ]] && echo everywhere || echo 'the local network')" \
+    "$([[ $REMOTE_ADMIN == yes ]] && echo ' and the local network' || echo ' only')" \
+    "$([[ $ENCRYPTION == required ]] && echo '; Encryption Required everywhere' || true)"
   printf '        lpadmin -p %s -E -v <printer URI, matched by serial> -m %s -o printer-is-shared=true -o media=%s\n' \
     "$QUEUE" "$MODEL" "$PAPER"
   printf '        lpadmin -d %s; restart avahi-daemon\n' "$QUEUE"
@@ -596,23 +784,26 @@ ct_run() {  # ct_run <function>: run one of the ct_* functions inside the contai
   local -a env=(
     "P_QUEUE=$QUEUE" "P_DRIVER=$DRIVER" "P_MODEL=$MODEL" "P_PAPER=$PAPER" "P_SERIAL=$P_SERIAL"
     "P_NETWORK_ACCESS=$NETWORK_ACCESS" "P_REMOTE_ADMIN=$REMOTE_ADMIN"
+    "P_ENCRYPTION=$ENCRYPTION" "P_AUTO_UPDATES=$AUTO_UPDATES"
   )
   if (( DRY_RUN )); then
     printf '    [dry-run] pct exec %s -- env %s bash -c <%s>\n' "$CTID" "${env[*]}" "$fn"
     [[ $fn != ct_provision ]] || ct_plan
     return 0
   fi
-  pct exec "$CTID" -- env "${env[@]}" bash -c "$(declare -f "$fn"); $fn"
+  pct_exec env "${env[@]}" bash -c "$(declare -f "$fn"); $fn" 2>&1 | printable
 }
 
 summary() {
   local ips=""
-  (( DRY_RUN )) || ips="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}')" || true
+  (( DRY_RUN )) || ips="$(pct_exec hostname -I 2>/dev/null | awk '{print $1}')" || true
+  [[ $ips =~ ^[0-9A-Fa-f.:]+$ ]] || ips=""
+  [[ $ips != *:* ]] || ips="[$ips]"
   cat <<EOF
 
   Done. Container $CTID ($CT_HOSTNAME), queue "$QUEUE".
     AirPrint:  shows up on iPhone/iPad/Mac as "$QUEUE @ $CT_HOSTNAME"
-    CUPS UI:   https://${ips:-<container-ip>}:631  (read-only from the LAN unless --remote-admin yes)
+    CUPS UI:   https://${ips:-<container-ip>}:631  (admin pages: $([[ $REMOTE_ADMIN == yes ]] && echo "local network, with a password" || echo "closed"))
     Shell:     pct enter $CTID
   Next: reserve ${ips:-its} address for the container's MAC on your router,
   and add the container to your backup job.
@@ -641,19 +832,18 @@ main() {
   fi
 
   (( EXISTING )) || create_ct
-  NEEDS_RESTART=0
   passthrough
   start_ct
-  local again="re-run with --existing --ctid $CTID (plus your printer/driver flags), not as a new container"
   log "Set up CUPS inside the container"
-  ct_run ct_provision || die "setup inside container $CTID failed (see the [ct] lines above). Fix the cause, then $again."
+  ct_run ct_provision || die "setup inside container $CTID failed (see the [ct] lines above). Fix the cause, then $(again)."
   log "Verify"
   if ct_run ct_verify; then
     if (( DRY_RUN )); then log "Dry run complete: nothing was changed."; else summary; fi
   else
-    die "some checks failed. Debug: pct enter $CTID; journalctl -u cups -u avahi-daemon; /var/log/cups/error_log. Then $again."
+    die "some checks failed. Debug: pct enter $CTID; journalctl -u cups -u avahi-daemon; /var/log/cups/error_log. Then $(again)."
   fi
 }
 
 # Run main only when executed, not when sourced (the tests source this file).
-if [[ ${BASH_SOURCE[0]} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then main "$@"; fi
+# BASH_SOURCE is unset for bash -c "$(curl ...)" and curl ... | bash.
+if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then main "$@"; fi
