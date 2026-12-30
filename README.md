@@ -12,7 +12,9 @@ iPhones, iPads and Macs find it on their own. No drivers, no app, no Raspberry P
 ![Debian 12 | 13](https://img.shields.io/badge/Debian-12%20%7C%2013-A81D33?logo=debian&logoColor=white)
 [![license](https://img.shields.io/github/license/konraddzbik/proxmox-cups-lxc)](LICENSE)
 
-[Install](#-install) · [Options](#%EF%B8%8F-options) · [Security](#security) · [Troubleshooting](#-troubleshooting)
+[Install](#-install) · [Admin page](#-admin-page) · [Options](#%EF%B8%8F-options) · [Security](#security) · [Troubleshooting](#-troubleshooting)
+
+<img src=".github/demo.svg" width="860" alt="Example run: the script shows its plan, sets up a Brother HL-1110 and checks the result">
 
 </div>
 
@@ -30,6 +32,7 @@ flowchart LR
 - 🔌 **Survives power cycles**: turn the printer off and on, and it keeps working.
 - 🔒 **Closed by default**: only your local network can print, the admin pages are shut, printed documents are deleted, security updates install themselves.
 - 👀 **No surprises**: `--dry-run` shows every change to the host first, and the script checks its own work at the end.
+- ✅ **Tried on real hardware**: a full install on a Proxmox host with a Brother USB printer.
 
 ## 🚀 Install
 
@@ -82,6 +85,32 @@ Without a terminal the script refuses to run unless you pass `--yes`.
 
 > [!TIP]
 > **Moving from a Raspberry Pi print server?** Turn the Pi off first, or pass another `--hostname`. Two hosts with the same Bonjour name make Avahi rename one of them (`printserver-2`).
+
+## 🔑 Admin page
+
+AirPrint doesn't need the CUPS admin page, so it's closed. To open it after the installation, run this on the Proxmox host:
+
+```bash
+bash -c "$(curl -fsSL https://github.com/konraddzbik/proxmox-cups-lxc/releases/latest/download/cups-lxc.sh)" cups-lxc --existing --ctid <ctid> --remote-admin yes
+pct exec <ctid> -- passwd root      # a new container has no root password
+```
+
+Then open `https://<container-ip>:631/admin` on the same local network and log in as `root`. The browser warns about the certificate because it's self-signed.
+
+- **Repeat the options you used** at install time, because the others go back to their defaults.
+- **To close it again**, run the first command without `--remote-admin yes`.
+
+<details>
+<summary><b>Often you don't need it</b>: common tasks from the host</summary>
+
+```bash
+pct exec <ctid> -- lpstat -t                  # printer status and waiting jobs
+pct exec <ctid> -- cancel -a                  # cancel all jobs
+pct exec <ctid> -- cupsenable <queue>         # resume a stopped printer
+pct exec <ctid> -- lpoptions -p <queue> -l    # list the printer's settings
+```
+
+</details>
 
 ## ⚙️ Options
 
@@ -162,7 +191,7 @@ When this was checked against the [Debian security tracker](https://security-tra
 
 - **Printing has no login.** Everyone on the local network can print, as with any AirPrint printer. CUPS believes the user name a client sends, so someone who claims another user's name can see the titles of that user's recent jobs.
 - **`--network-access any` can mean the internet.** The container gets a public IPv6 address if your network offers one. Unless your router filters inbound IPv6, anyone can then print.
-- **`--remote-admin yes` needs a password.** A new container has none for root, so nobody can log in until you set one: `pct exec <ctid> -- passwd root`.
+- **`--remote-admin yes` needs a password.** A new container has none for root, so nobody can log in until you set one, see [Admin page](#-admin-page).
 - **Encryption uses a self-signed certificate.** It protects documents from someone listening in, not from someone who impersonates the server. With `--encryption required`, test your devices: Apple doesn't document how every iOS version handles it.
 - **Jobs that are waiting are on disk**, unencrypted, until the printer takes them. A backup made at that moment contains them, so encrypt your backups if that matters.
 - **USB isolation rests on file permissions.** The container may open USB nodes in general, but only the printer's node belongs to it (matched by serial number, if it has a usable one). A device that another udev rule makes world-writable (`0666`) is open to it too.
