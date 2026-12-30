@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 368" width="960" height="368" role="img" aria-label="Example run of cups-lxc.sh: it shows the plan, sets up the printer and checks the result">
+<rect width="960" height="368" rx="12" fill="#0d1117" stroke="#30363d"/>
+<circle cx="24" cy="22" r="6" fill="#ff5f57"/><circle cx="44" cy="22" r="6" fill="#febc2e"/><circle cx="64" cy="22" r="6" fill="#28c840"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" xml:space="preserve">
+<text x="24" y="64" xml:space="preserve"><tspan fill="#7ee787">root@pve:~# </tspan><tspan fill="#ffffff">bash cups-lxc.sh</tspan></text>
+<text x="24" y="112" xml:space="preserve"><tspan fill="#8b949e">  Proxmox: </tspan><tspan fill="#c9d1d9">new container 110 from local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst</tspan></text>
+<text x="24" y="136" xml:space="preserve"><tspan fill="#8b949e">  CT:      </tspan><tspan fill="#c9d1d9">hostname printserver, 1 core(s), 512 MiB, 4 GiB on local-lvm, unprivileged, starts on boot</tspan></text>
+<text x="24" y="160" xml:space="preserve"><tspan fill="#8b949e">  Network: </tspan><tspan fill="#c9d1d9">vmbr0, IPv4 dhcp, IPv6 auto</tspan></text>
+<text x="24" y="184" xml:space="preserve"><tspan fill="#8b949e">  Printer: </tspan><tspan fill="#ffa657">04f9:0054 Brother HL-1110 series → queue &quot;HL-1110&quot;, driver brlaser, model auto, paper A4</tspan></text>
+<text x="24" y="208" xml:space="preserve"><tspan fill="#8b949e">  CUPS:    </tspan><tspan fill="#c9d1d9">network access local, remote admin no, encryption optional</tspan></text>
+<text x="24" y="232" xml:space="preserve"><tspan fill="#8b949e">  Updates: </tspan><tspan fill="#c9d1d9">upgrade packages now, then Debian security updates automatically</tspan></text>
+<text x="24" y="280" xml:space="preserve"><tspan fill="#8b949e">    [ct] </tspan><tspan fill="#c9d1d9">queue HL-1110 ready</tspan></text>
+<text x="24" y="304" xml:space="preserve"><tspan fill="#7ee787">    ✓ </tspan><tspan fill="#c9d1d9">printed documents not kept</tspan></text>
+<text x="24" y="328" xml:space="preserve"><tspan fill="#7ee787">    13 passed, 0 failed</tspan><tspan fill="#c9d1d9"></tspan></text>
+</g>
+</svg>
