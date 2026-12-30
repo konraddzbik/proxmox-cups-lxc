@@ -380,6 +380,21 @@ t "  … / is open to everyone, as asked"          0 has / 'Allow all'
 t "  … /admin asks for a login, also where Debian 12 has none" 0 bash -c "[[ \$(grep -c 'AuthType Default' '$ETC/cups/cupsd.conf') == 3 ]]"
 t "  … never Allow all on /admin"                 nonzero has /admin/log 'Allow all'
 
+# avahi-browse prints the record and then never returns, as seen on Debian 12.
+VS="$WORK/verify-stubs"; mkdir -p "$VS"
+printf '#!/bin/sh\necho "192.0.2.5 "\n' >"$VS/hostname"
+cat >"$VS/avahi-browse" <<'STUB'
+#!/bin/sh
+echo '=;eth0;IPv4;HL-1110;_ipp._tcp;local;ct.local;192.0.2.5;631;"rp=printers/HL-1110" "URF=V1.4"'
+exec sleep 60
+STUB
+chmod +x "$VS"/*
+VERIFY_FN="$(bash -c "source '$ROOT/cups-lxc.sh'; declare -f ct_verify")"
+env P_QUEUE=HL-1110 P_DRIVER=brlaser P_NETWORK_ACCESS=local P_REMOTE_ADMIN=no P_ENCRYPTION=optional \
+  P_AUTO_UPDATES=no PATH="$VS:$CT:$PATH" bash -c "$VERIFY_FN; ct_verify" >"$OUT" 2>&1
+t "verify: finds the Bonjour record though avahi-browse hangs" 0 out '✓ advertised over Bonjour'
+t "  … and the AirPrint one"                      0 out '✓ AirPrint TXT record'
+
 echo "ways to start it"
 t "bash -c with the script's text (one-line install)" 0 bash -c 'bash -c "$(cat "$1")" cups-lxc --version | grep -qx "[0-9.]*"' _ "$ROOT/cups-lxc.sh"
 t "bash < script"                                 0 bash -c 'bash -s -- --version <"$1" | grep -qx "[0-9.]*"' _ "$ROOT/cups-lxc.sh"

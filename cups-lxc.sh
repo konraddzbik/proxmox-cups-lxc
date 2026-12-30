@@ -719,7 +719,8 @@ ct_verify() {
   shared()    { lpoptions -p "$P_QUEUE" | tr ' ' '\n' | grep -qx 'printer-is-shared=true'; }
   # Only this container's records (by address) for this queue (by CUPS's rp= key).
   # avahi-browse sometimes never returns, even with -t, so it gets a time limit.
-  own()       { timeout -k 2 5 avahi-browse -rtp _ipp._tcp 2>/dev/null \
+  # Being cut off isn't a failure (pipefail): the record has been printed by then.
+  own()       { { timeout -k 2 5 avahi-browse -rtp _ipp._tcp 2>/dev/null || true; } \
                   | awk -F';' -v ips="$ips" '$1=="=" && index(ips, " " $8 " ")' \
                   | grep -F "\"rp=printers/$P_QUEUE\""; }
   record()    { local _; for _ in $(seq 6); do own | grep -q -- "$1" && return 0; sleep 1; done; return 1; }
